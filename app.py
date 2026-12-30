@@ -662,7 +662,7 @@ def run_streamlit_app() -> None:
         st.dataframe(pd.DataFrame(cmp_rows))
 
 
-if __name__ == "__main__":z
+if __name__ == "__main__":
     if "--cli" in sys.argv:
         print_cli_report()
     else:
