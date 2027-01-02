@@ -1,18 +1,12 @@
-"""波智浮｜澳門河口鹹潮即時診斷、雲端串接、預測與雙能源評估系統
-
-整合重點：
-1. 保留 3 個核心分頁、寬版排版與自訂 KPI 卡片，並相容 Streamlit 1.32–1.5x+。
-2. 打通完整閉環：單筆快查／上中下游多站鹹界內插／短序列與 CSV／LoRaWAN 雲端 CSV 即時串接，一鍵帶入 Tab 1 執行分級與 1–6 小時預測。
-3. 水文科學嚴謹：25°C 電導率溫度補償（EC25）、PSS-78 實用鹽度與微鹹水區（<2 PSU）平滑換算、psu_to_ec25() 精確反算及單點異常跳變防誤判。
-4. 硬體雙能源與模擬：無線模組動態重算功耗、TPL5110 硬體斷電門控對比，以及 30 天澳門河口混合天氣基準模擬曲線。
-"""
-
 from __future__ import annotations
 
+import hashlib
 import inspect
 import io
+import math
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlparse
 
 import numpy as np
@@ -27,7 +21,7 @@ from sklearn.metrics import mean_absolute_error
 # 頁面基礎設定與一目了然視覺樣式
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="波智浮｜澳門河口鹹潮診斷、雲端串接與雙能源系統",
+    page_title="波智浮｜澳門河口鹹潮診斷、預測與雙能源系統",
     page_icon="🌊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -36,35 +30,49 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-      .block-container { padding-top: 1.4rem; padding-bottom: 2rem; max-width: 1320px; }
+      .block-container { padding-top: 1.25rem; padding-bottom: 2rem; max-width: 1320px; }
       .hero-banner {
-        border-radius: 12px; padding: 16px 22px; margin-bottom: 16px;
+        border-radius: 12px; padding: 14px 20px; margin-bottom: 12px;
         border-left: 6px solid #2A82C9; background: #F8FAFC;
         border-top: 1px solid #E2E8F0; border-right: 1px solid #E2E8F0; border-bottom: 1px solid #E2E8F0;
       }
       .status-card {
-        border-radius: 12px; padding: 18px 22px; margin: 10px 0 16px 0;
+        border-radius: 12px; padding: 16px 20px; margin: 4px 0 12px 0;
         color: #0F172A; border-left: 7px solid;
       }
       .kpi-card {
         background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px;
-        padding: 14px 16px; height: 100%;
+        padding: 12px 14px; height: 100%;
       }
-      .kpi-label { font-size: 0.84rem; color: #64748B; font-weight: 600; margin-bottom: 4px; }
-      .kpi-value { font-size: 1.50rem; font-weight: 800; color: #0F172A; line-height: 1.25; white-space: nowrap; }
-      .kpi-sub { font-size: 0.80rem; color: #475569; margin-top: 4px; }
+      .kpi-label { font-size: 0.82rem; color: #64748B; font-weight: 600; margin-bottom: 4px; }
+      .kpi-value { font-size: 1.38rem; font-weight: 800; color: #0F172A; line-height: 1.25; }
+      .kpi-sub { font-size: 0.78rem; color: #475569; margin-top: 4px; line-height: 1.3; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-MODE_SINGLE = "① 單筆即時快查（輸入鹽度／電導率馬上判讀）"
-MODE_MULTI = "② 多筆時序／上中下游多站分析（可直接在表格修改數據）"
-MODE_SERIES = "③ 示範情境／CSV 上傳／雲端浮球數據（1–6 小時 AI 趨勢預測）"
+TIDE_OPTIONS = [
+    "平潮／未知",
+    "漲潮階段（海水上溯）",
+    "高潮轉折前後",
+    "退潮階段（淡水稀釋）",
+]
 
-SRC_DEMO = "內建磨刀門測試情境"
-SRC_UPLOAD = "上傳本地實測 CSV"
-SRC_CLOUD = "已讀取的雲端硬體數據（Tab 2）"
+UNIT_OPTIONS = [
+    "mg/L (氯化物 Cl⁻)",
+    "PSU (實用鹽度 / ‰)",
+    "mS/cm (電導率 EC)",
+    "µS/cm (電導率 EC)",
+]
+
+TABLE_COLUMNS = ["時間／測點", "實測數值", "水溫 (°C)", "距河口距離 (km, 選填)"]
+DEFAULT_CL_LIMIT = 250.0
+NACL_CL_RATIO = 35.453 / (22.98976928 + 35.453)  # ≈ 0.6066 (1 g/L NaCl ≈ 606.6 mg/L Cl-)
+
+_RE_FULL_DT = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$")
+_RE_MD_TIME = re.compile(r"^\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?$")
+_RE_TIME_ONLY = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 
 
 def _stretch_kwargs(fn) -> dict:
@@ -78,6 +86,29 @@ def _stretch_kwargs(fn) -> dict:
     except Exception:
         pass
     return {}
+
+
+def _is_valid_num(val) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        f = float(val)
+        return not math.isnan(f) and not math.isinf(f)
+    except (TypeError, ValueError):
+        return False
+
+
+def _df_signature(df: pd.DataFrame) -> str:
+    """產生表格內容指紋，用來偵測使用者是否已修改剛載入的官方區間資料。"""
+    norm_rows = []
+    for _, row in df.iterrows():
+        raw_l = row.get("時間／測點")
+        label = "" if raw_l is None or (isinstance(raw_l, float) and math.isnan(raw_l)) else str(raw_l).strip()
+        val = f"{float(row.get('實測數值')):.4f}" if _is_valid_num(row.get("實測數值")) else ""
+        tmp = f"{float(row.get('水溫 (°C)')):.2f}" if _is_valid_num(row.get("水溫 (°C)")) else ""
+        dst = f"{float(row.get('距河口距離 (km, 選填)')):.2f}" if _is_valid_num(row.get("距河口距離 (km, 選填)")) else ""
+        norm_rows.append(f"{label}|{val}|{tmp}|{dst}")
+    return hashlib.sha256("\n".join(norm_rows).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +133,6 @@ def ec25_to_psu(ec25_ms_cm: float) -> float:
     sq = np.sqrt(rt)
     a = [0.0080, -0.1692, 25.3851, 14.0941, -7.0261, 2.7081]
     s_pss78 = a[0] + a[1] * sq + a[2] * rt + a[3] * (rt ** 1.5) + a[4] * (rt ** 2) + a[5] * (rt ** 2.5)
-    # 淡水至微鹹水（EC25 < 3.6 mS/cm ≈ 2 PSU）以過原點平滑修正，避免 PSS-78 低值截距誤差
     s_low = 0.483 * ec25_ms_cm + 0.011 * (ec25_ms_cm ** 2)
     if ec25_ms_cm < 3.6:
         weight = np.clip((ec25_ms_cm - 1.5) / 2.1, 0.0, 1.0)
@@ -128,12 +158,10 @@ def psu_to_ec25(psu: float) -> float:
 
 
 def psu_to_cl_mg_l(psu: float) -> float:
-    """由實用鹽度 (PSU) 估算氯離子濃度 Cl- (mg/L)。"""
     return max(0.0, float(psu) * CL_PER_PSU)
 
 
 def cl_to_psu(cl_mg_l: float) -> float:
-    """由氯離子濃度 Cl- (mg/L) 反推約當實用鹽度 (PSU)。"""
     return max(0.0, float(cl_mg_l) / CL_PER_PSU)
 
 
@@ -166,6 +194,124 @@ def convert_any_input(value: float, unit: str, temp_c: float = 25.0) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 表格預設資料生成器
+# ---------------------------------------------------------------------------
+def make_default_input_df() -> pd.DataFrame:
+    """預設 3 筆時序範例，讓一打開網頁即可同時看到診斷結果與未來幾小時預測曲線。"""
+    return pd.DataFrame(
+        [
+            {"時間／測點": "10:00", "實測數值": 95.0, "水溫 (°C)": 21.0, "距河口距離 (km, 選填)": np.nan},
+            {"時間／測點": "11:00", "實測數值": 120.0, "水溫 (°C)": 21.5, "距河口距離 (km, 選填)": np.nan},
+            {"時間／測點": "12:00", "實測數值": 148.0, "水溫 (°C)": 22.0, "距河口距離 (km, 選填)": np.nan},
+        ],
+        columns=TABLE_COLUMNS,
+    )
+
+
+def make_single_row_df() -> pd.DataFrame:
+    """重置表格後回到的乾淨單列範例。"""
+    return pd.DataFrame(
+        [{"時間／測點": "實測樣本 1", "實測數值": 45.0, "水溫 (°C)": 22.0, "距河口距離 (km, 選填)": np.nan}],
+        columns=TABLE_COLUMNS,
+    )
+
+
+def make_offline_official_demo_df() -> pd.DataFrame:
+    """無法連線澳門海事局官網時的離線參考範例（明確標記非即時連線）。"""
+    return pd.DataFrame(
+        [
+            {"時間／測點": "離線參考範例（低值）", "實測數值": 80.0, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan},
+            {"時間／測點": "離線參考範例（高值）", "實測數值": 210.0, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan},
+        ],
+        columns=TABLE_COLUMNS,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 智慧時間戳解析（用於把表格轉換成可供預測的標準時序 DataFrame）
+# ---------------------------------------------------------------------------
+def _parse_single_timestamp(label: str, ref_date) -> pd.Timestamp | None:
+    s = label.strip()
+    if not s:
+        return None
+    if _RE_FULL_DT.match(s):
+        ts = pd.to_datetime(s, errors="coerce")
+        return None if pd.isna(ts) else pd.Timestamp(ts)
+    if _RE_MD_TIME.match(s):
+        ts = pd.to_datetime(f"{ref_date.year}-{s.replace('/', '-')}", errors="coerce")
+        return None if pd.isna(ts) else pd.Timestamp(ts)
+    m = _RE_TIME_ONLY.match(s)
+    if m:
+        hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            return pd.Timestamp(ref_date.year, ref_date.month, ref_date.day, hh, mm, ss)
+    return None
+
+
+def build_timeseries_from_table_rows(
+    series_rows: list[dict],
+    fallback_interval_min: int = 15,
+    cloud_wl_map: dict[str, float] | None = None,
+) -> tuple[pd.DataFrame, bool, str]:
+    """
+    將表格中的列轉換為標準時序 DataFrame（欄位：timestamp, label, cl_mg_l, 選配 water_level）。
+    回傳：(df_ts, used_parsed_time, note_text)
+    """
+    if not series_rows:
+        return pd.DataFrame(columns=["timestamp", "label", "cl_mg_l"]), False, "尚無有效數據"
+
+    ref_date = datetime.now().date()
+    parsed_list = [_parse_single_timestamp(r["raw_label"], ref_date) for r in series_rows]
+    non_null_count = sum(ts is not None for ts in parsed_list)
+    unique_parsed = {ts for ts in parsed_list if ts is not None}
+
+    if non_null_count == len(series_rows) and len(unique_parsed) >= min(2, len(series_rows)):
+        # 處理純時刻跨午夜（例如 23:00 -> 00:00）
+        if all(_RE_TIME_ONLY.match(r["raw_label"].strip()) for r in series_rows):
+            adj = []
+            day_offset = 0
+            prev_ts = None
+            for ts in parsed_list:
+                cand = ts + timedelta(days=day_offset)
+                if prev_ts is not None and prev_ts.hour >= 18 and cand.hour < 6 and cand < prev_ts:
+                    day_offset += 1
+                    cand = ts + timedelta(days=day_offset)
+                adj.append(cand)
+                prev_ts = cand
+            timestamps = adj
+        else:
+            timestamps = parsed_list
+        used_parsed = True
+        note = "自動解析表格「時間／測點」欄位為時間軸"
+    else:
+        end_t = pd.Timestamp.now().floor("min")
+        n = len(series_rows)
+        timestamps = [end_t - timedelta(minutes=int(fallback_interval_min) * (n - 1 - i)) for i in range(n)]
+        used_parsed = False
+        note = f"未偵測到標準時間格式，改依預設每筆間隔 {fallback_interval_min} 分鐘推算時間軸"
+
+    records = []
+    for r, ts in zip(series_rows, timestamps):
+        rec = {
+            "timestamp": pd.Timestamp(ts),
+            "label": r["label"],
+            "cl_mg_l": r["cl_mg_l"],
+        }
+        if cloud_wl_map:
+            wl = cloud_wl_map.get(pd.Timestamp(ts).strftime("%Y-%m-%d %H:%M:%S"))
+            if wl is None:
+                wl = cloud_wl_map.get(pd.Timestamp(ts).strftime("%Y-%m-%d %H:%M"))
+            if wl is not None and not pd.isna(wl):
+                rec["water_level"] = float(wl)
+        records.append(rec)
+
+    df_ts = pd.DataFrame(records).sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+    if "water_level" in df_ts.columns and df_ts["water_level"].notna().sum() < 4:
+        df_ts = df_ts.drop(columns=["water_level"])
+    return df_ts, used_parsed, note
+
+
+# ---------------------------------------------------------------------------
 # CSV / 雲端表格欄位自動辨識與安全清洗
 # ---------------------------------------------------------------------------
 def _find_matching_col(columns: list[str], candidates: list[str]) -> str | None:
@@ -184,7 +330,7 @@ def parse_salinity_dataframe(
     temp_col: str | None = None,
     wl_col: str | None = None,
 ) -> tuple[pd.DataFrame | None, str]:
-    """統一清洗本地 CSV 或雲端硬體 CSV，保留缺值 NaN 以便觸發品質提示。"""
+    """統一清洗雲端硬體 CSV，保留缺值 NaN 以便觸發品質提示。"""
     if raw_df is None or raw_df.empty:
         return None, "資料表為空。"
 
@@ -198,14 +344,12 @@ def parse_salinity_dataframe(
     if work["timestamp"].notna().sum() == 0:
         return None, f"時間欄位「{t_col}」無法解析為有效時間格式。"
 
-    # 溫度欄
     tc = temp_col if temp_col in cols else _find_matching_col(cols, ["temperature", "temp", "temp_c", "water_temp", "水溫", "溫度"])
     if tc:
         temp_series = pd.to_numeric(work[tc], errors="coerce").fillna(25.0)
     else:
         temp_series = pd.Series(25.0, index=work.index, dtype=float)
 
-    # 水位／潮位欄（選填）
     wc = wl_col if wl_col in cols else _find_matching_col(cols, ["water_level", "tide", "level", "wl", "潮位", "水位"])
     out = pd.DataFrame({"timestamp": work["timestamp"]})
     if wc:
@@ -213,7 +357,6 @@ def parse_salinity_dataframe(
     if tc:
         out["temperature"] = pd.to_numeric(work[tc], errors="coerce")
 
-    # 鹽度／氯化物／電導率欄
     kind = value_kind
     v_col = value_col if value_col in cols else None
     if v_col is None:
@@ -237,13 +380,10 @@ def parse_salinity_dataframe(
         return None, "找不到鹽度／氯化物／電導率欄位（例如 cl_mg_l、salinity、ec 或手動指定欄位）。"
 
     vals = pd.to_numeric(work[v_col], errors="coerce")
-    cl_vals = []
-    for v, t in zip(vals, temp_series):
-        if pd.isna(v):
-            cl_vals.append(np.nan)
-        else:
-            cl_vals.append(convert_any_input(float(v), kind, float(t))["cl_mg_l"])
-    out["cl_mg_l"] = cl_vals
+    out["cl_mg_l"] = [
+        np.nan if pd.isna(v) else convert_any_input(float(v), kind, float(t))["cl_mg_l"]
+        for v, t in zip(vals, temp_series)
+    ]
 
     out = out.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
     if out.empty:
@@ -252,77 +392,193 @@ def parse_salinity_dataframe(
 
 
 # ---------------------------------------------------------------------------
-# 澳門水道鹹潮風險評估引擎（結合物理分級 + 潮汐趨勢 + 異常跳變保護）
+# 全站唯一鹹潮風險判定引擎（嚴格分帶、零重疊、健康指數 = 100 - 風險指數）
 # ---------------------------------------------------------------------------
 def classify_saltwater_intrusion(
     cl_mg_l: float,
-    cl_limit: float = 250.0,
+    cl_limit: float = DEFAULT_CL_LIMIT,
     trend_cl_per_h: float = 0.0,
     tide_phase: str = "平潮／未知",
     is_spike: bool = False,
 ) -> dict:
-    """輸出直觀的 4 級鹹潮診斷結果、綜合指數 (0-100) 與操作建議。"""
+    """
+    全站唯一判定函式（保證等級、風險指數、健康指數與餘裕說明 100% 同步）：
+      - 正常（安全）    ：風險指數 0–39 ｜ 健康指數 61–100
+      - 注意（逼近）    ：風險指數 40–64｜ 健康指數 36–60
+      - 警戒（超標）    ：風險指數 65–84｜ 健康指數 16–35
+      - 危險（嚴重超標）：風險指數 85–100｜ 健康指數 0–15
+      - 待複核（突變）  ：風險指數與健康指數暫緩評分（None）
+    """
     if is_spike:
         return {
+            "level_code": -1,
+            "short": "待複核",
             "level": "待複核（數值突變）",
             "color": "#D97706",
             "bg": "#FFFBEB",
             "icon": "🟠",
-            "score": 65,
-            "summary": "偵測到單步劇烈跳變，疑似感測器氣泡、接觸不良或干擾，暫不直接判定嚴重鹹潮。",
+            "score": None,
+            "health_score": None,
+            "margin_value": "暫緩判定",
+            "margin_sub": "單步跳變過大，請先人工複核",
+            "summary": "偵測到單步劇烈跳變，疑似感測器氣泡、接觸不良或干擾，暫不納入常規風險評分與趨勢預測。",
             "action": "請先依五步複核流程檢查電極與連線，並以手持儀器複測確認。",
             "water_intake": "暫緩自動判定，優先人工複核",
         }
 
-    ratio = cl_mg_l / max(cl_limit, 1.0)
-    base_score = min(65.0, ratio * 55.0)
-    trend_score = np.clip((trend_cl_per_h / max(cl_limit * 0.25, 10.0)) * 20.0, -5.0, 20.0)
-    tide_bonus = 15.0 if "漲潮" in tide_phase else (5.0 if "高潮" in tide_phase else 0.0)
-    score = int(np.clip(round(base_score + max(0.0, trend_score) + tide_bonus), 0, 100))
+    cl = max(0.0, float(cl_mg_l))
+    limit = max(1.0, float(cl_limit))
+    warn_line = limit * 0.6
+    severe_line = limit * 2.0
+    ratio = cl / limit
 
-    if cl_mg_l >= cl_limit * 2.0:
+    # 趨勢與潮汐僅作為「同等級內微調」（0..5 分），確保絕不跨帶出現矛盾分數
+    trend_adj = 0.0
+    if trend_cl_per_h > 0:
+        trend_adj += min(3.0, (trend_cl_per_h / max(limit * 0.25, 10.0)) * 3.0)
+    if "漲潮" in tide_phase:
+        trend_adj += 2.0
+    elif "高潮" in tide_phase:
+        trend_adj += 1.0
+
+    # 嚴重超標：>= 2.0 × limit -> 85..100
+    if cl >= severe_line:
+        prog = min(1.0, (cl - severe_line) / max(severe_line, 1.0))
+        score = int(np.clip(round(85.0 + prog * 13.0 + min(2.0, trend_adj * 0.4)), 85, 100))
         return {
+            "level_code": 3,
+            "short": "危險",
             "level": "嚴重鹹潮入侵（紅色警報）",
             "color": "#DC2626",
             "bg": "#FEF2F2",
             "icon": "🔴",
-            "score": max(score, 85),
-            "summary": f"氯化物達 {cl_mg_l:.1f} mg/L（超過 {cl_limit:.0f} mg/L 國標限值 {ratio:.1f} 倍），該水道處於強烈鹹水入侵狀態。",
+            "score": score,
+            "health_score": 100 - score,
+            "margin_value": f"超標 +{cl - limit:.1f} mg/L",
+            "margin_sub": f"已達限值的 {ratio:.2f} 倍（嚴重）",
+            "summary": f"氯化物達 {cl:.1f} mg/L（超過 {limit:.0f} mg/L 限值 {ratio:.2f} 倍），該水道處於強烈鹹水入侵狀態。",
             "action": "縮短浮球採樣至 5 分鐘，通知管理人員複核；若屬取水口水道，依現場規程評估搶淡或調度水庫儲水。",
-            "water_intake": "不適宜直接取淡（高度超標）",
+            "water_intake": "不適宜直接取淡（嚴重超標）",
         }
-    if cl_mg_l >= cl_limit:
+
+    # 超標警示：1.0 × limit <= cl < 2.0 × limit -> 65..84
+    if cl >= limit:
+        prog = (cl - limit) / max(severe_line - limit, 1e-6)
+        score = int(np.clip(round(65.0 + prog * 16.0 + min(3.0, trend_adj * 0.6)), 65, 84))
         return {
+            "level_code": 2,
+            "short": "警戒",
             "level": "鹹潮超標警示（橙色警報）",
             "color": "#EA580C",
             "bg": "#FFF7ED",
             "icon": "🟠",
-            "score": max(score, 68),
-            "summary": f"氯化物達 {cl_mg_l:.1f} mg/L，已超過 {cl_limit:.0f} mg/L 飲用水原水氯化物參考閾值。",
+            "score": score,
+            "health_score": 100 - score,
+            "margin_value": f"超標 +{cl - limit:.1f} mg/L",
+            "margin_sub": f"已達限值的 {ratio:.2f} 倍（超標）",
+            "summary": f"氯化物達 {cl:.1f} mg/L，已超過 {limit:.0f} mg/L 飲用水原水氯化物參考閾值。",
             "action": "啟動高頻追蹤（5 分鐘採樣）並比對澳門海事局漲退潮時刻，把握低潮窗口評估水質回落。",
             "water_intake": "超過飲用水原水標準，需複核調度",
         }
-    if cl_mg_l >= cl_limit * 0.6 or (cl_mg_l + trend_cl_per_h >= cl_limit and trend_cl_per_h > 0):
+
+    # 注意／逼近：0.6 × limit <= cl < limit 或 1 小時趨勢恐破限值 -> 40..64
+    trend_cross = (trend_cl_per_h > 0) and ((cl + trend_cl_per_h) >= limit)
+    if cl >= warn_line or trend_cross:
+        if cl >= warn_line:
+            prog = (cl - warn_line) / max(limit - warn_line, 1e-6)
+            summary = f"目前氯化物為 {cl:.1f} mg/L（已達注意線 {warn_line:.0f} mg/L，距超標尚餘 {limit - cl:.1f} mg/L）。"
+            margin_sub = "已達注意線，距超標仍差正值"
+        else:
+            prog = max(0.0, cl / max(limit, 1e-6))
+            summary = (
+                f"目前氯化物為 {cl:.1f} mg/L（尚未達注意線），但依上升速率 {trend_cl_per_h:+.1f} mg/L·h "
+                f"推估 1 小時後恐達 {cl + trend_cl_per_h:.1f} mg/L。"
+            )
+            margin_sub = "當下未超標，但趨勢逼近限值"
+        score = int(np.clip(round(40.0 + prog * 20.0 + min(4.0, trend_adj * 0.8)), 40, 64))
         return {
+            "level_code": 1,
+            "short": "注意",
             "level": "鹹潮逼近注意（黃色注意）",
             "color": "#CA8A04",
             "bg": "#FEFCE8",
             "icon": "🟡",
-            "score": max(score, 45),
-            "summary": f"目前氯化物為 {cl_mg_l:.1f} mg/L（距閾值餘裕 {max(0.0, cl_limit - cl_mg_l):.1f} mg/L），結合趨勢具上溯逼近風險。",
+            "score": score,
+            "health_score": 100 - score,
+            "margin_value": f"距超標 +{limit - cl:.1f} mg/L",
+            "margin_sub": margin_sub,
+            "summary": summary,
             "action": "密切留意未來 1–6 小時漲潮推升變化，建議開啟端側異常即時上報模式。",
-            "water_intake": "尚可取水，但需提防漲潮超標",
+            "water_intake": "尚未超標，但需提防漲潮升濃",
         }
+
+    # 正常（安全）：cl < 0.6 × limit 且無 1h 破線趨勢 -> 0..39
+    prog = cl / max(warn_line, 1e-6)
+    score = int(np.clip(round(prog * 34.0 + min(5.0, trend_adj)), 0, 39))
     return {
+        "level_code": 0,
+        "short": "正常",
         "level": "淡水／低鹹度正常（綠色安全）",
         "color": "#16A34A",
         "bg": "#F0FDF4",
         "icon": "🟢",
-        "score": min(score, 35),
-        "summary": f"目前氯化物為 {cl_mg_l:.1f} mg/L，遠低於 {cl_limit:.0f} mg/L 限值，水道維持良好淡水狀態。",
+        "score": score,
+        "health_score": 100 - score,
+        "margin_value": f"距注意 +{warn_line - cl:.1f} mg/L",
+        "margin_sub": f"距超標限值尚餘 {limit - cl:.1f} mg/L（安全）",
+        "summary": f"目前氯化物為 {cl:.1f} mg/L，低於注意線 {warn_line:.0f} mg/L 與限值 {limit:.0f} mg/L，處於安全淡水狀態。",
         "action": "維持常規省電模式（15 分鐘採樣、定時打包上傳）即可，節省浮球儲能。",
         "water_intake": "適宜常規取水與監測",
     }
+
+
+def render_top_status_block(
+    container,
+    diag: dict,
+    cl_mg_l: float,
+    psu: float,
+    ec25_ms_cm: float,
+    sample_label: str,
+    source_label: str,
+    cl_threshold: float,
+    temp_note: str = "",
+    extra_warning: str | None = None,
+) -> None:
+    """在 Tab 1 最上方渲染統一的「鹹潮綜合風險指數」橫幅與 4 張 KPI 卡。"""
+    with container:
+        score_str = f"{diag['score']} / 100" if diag["score"] is not None else "待複核"
+        health_str = f"{diag['health_score']} / 100" if diag["health_score"] is not None else "待複核"
+        st.markdown(
+            f"""
+            <div class="status-card" style="background:{diag['bg']};border-left-color:{diag['color']};">
+              <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;">
+                <div style="font-size:1.22rem;font-weight:800;color:{diag['color']};">
+                  {diag['icon']} {diag['level']} ｜ 鹹潮綜合風險指數：{score_str}
+                </div>
+                <div style="font-size:0.82rem;color:#475569;">
+                  顯示樣本：<strong>{sample_label}</strong> ｜ 來源：{source_label} ｜ 門檻：{cl_threshold:.0f} mg/L
+                </div>
+              </div>
+              <div style="margin-top:6px;font-size:0.95rem;">{diag['summary']}</div>
+              <div style="margin-top:5px;font-size:0.89rem;color:#334155;">
+                <strong>取水評估：</strong>{diag['water_intake']} ｜ <strong>建議措施：</strong>{diag['action']}
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        k1, k2, k3, k4 = st.columns(4)
+        render_kpi(k1, "鹹潮綜合風險指數", score_str, f"越低越安全 · 等級：{diag['short']}")
+        render_kpi(k2, "整體健康指數", health_str, "= 100 − 風險指數（完全同步）" if diag["score"] is not None else "突變異常暫緩計算")
+        sub_ec = f"{psu:.3f} PSU · EC25 {ec25_ms_cm:.3f} mS/cm"
+        if temp_note:
+            sub_ec += f"（{temp_note}）"
+        render_kpi(k3, "估算氯離子 Cl⁻", f"{cl_mg_l:.1f} mg/L", sub_ec)
+        render_kpi(k4, "警戒線餘裕／超標", diag["margin_value"], diag["margin_sub"])
+
+        if extra_warning:
+            st.warning(extra_warning)
 
 
 def estimate_salinity_front_km(df_st: pd.DataFrame, cl_limit: float) -> tuple[float | None, str]:
@@ -353,23 +609,24 @@ def estimate_salinity_front_km(df_st: pd.DataFrame, cl_limit: float) -> tuple[fl
 
 
 # ---------------------------------------------------------------------------
-# 時序預測引擎（依樣本量自動切換：阻尼線性趨勢 vs Random Forest 1h 模型）
+# 時序預測引擎（短序列阻尼線性趨勢 vs ≥60 筆 Random Forest 1h 模型）
 # ---------------------------------------------------------------------------
 def forecast_salinity_series(df: pd.DataFrame, horizon_hours: int = 3) -> dict:
-    """對含 timestamp, cl_mg_l (, water_level, temperature) 的時序輸出預測與基準比較。"""
-    work = df.sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+    """對含 timestamp, cl_mg_l (, water_level) 的時序輸出未來 1–6 小時預測與基準比較。"""
+    work = df.sort_values("timestamp", kind="mergesort").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
     valid = work.dropna(subset=["cl_mg_l"]).reset_index(drop=True)
     n = len(valid)
     if n < 2:
         return {
-            "mode": "單點模式（需 ≥2 筆才可推算趨勢）",
+            "mode": "單點模式（表格需 ≥2 筆才可推算趨勢）",
             "future_df": pd.DataFrame(),
             "trend_per_h": 0.0,
             "metrics": None,
         }
 
     diffs_min = valid["timestamp"].diff().dt.total_seconds().dropna() / 60.0
-    dt_min = float(diffs_min.median()) if not diffs_min.empty else 15.0
+    pos_diffs = diffs_min[diffs_min > 0]
+    dt_min = float(pos_diffs.median()) if not pos_diffs.empty else 15.0
     dt_min = max(1.0, dt_min)
     steps_1h = max(1, int(round(60.0 / dt_min)))
 
@@ -410,11 +667,11 @@ def forecast_salinity_series(df: pd.DataFrame, horizon_hours: int = 3) -> dict:
                 pred_1h = float(rf.predict(latest_x)[0])
                 last_t = valid["timestamp"].iloc[-1]
                 last_v = float(valid["cl_mg_l"].iloc[-1])
-                f_rows = [{"timestamp": last_t + timedelta(hours=1), "pred_cl_mg_l": round(max(0.0, pred_1h), 1)}]
+                f_rows = [{"horizon_h": 1, "timestamp": last_t + timedelta(hours=1), "pred_cl_mg_l": round(max(0.0, pred_1h), 1)}]
                 delta_1h = pred_1h - last_v
                 for h in range(2, horizon_hours + 1):
                     damped = f_rows[-1]["pred_cl_mg_l"] + delta_1h * (0.65 ** (h - 1))
-                    f_rows.append({"timestamp": last_t + timedelta(hours=h), "pred_cl_mg_l": round(max(0.0, damped), 1)})
+                    f_rows.append({"horizon_h": h, "timestamp": last_t + timedelta(hours=h), "pred_cl_mg_l": round(max(0.0, damped), 1)})
                 return {
                     "mode": f"Random Forest 機器學習時序預測（樣本數 n={n}）",
                     "future_df": pd.DataFrame(f_rows),
@@ -428,7 +685,7 @@ def forecast_salinity_series(df: pd.DataFrame, horizon_hours: int = 3) -> dict:
     cur = last_v
     for h in range(1, horizon_hours + 1):
         cur = max(0.0, cur + trend_per_h * (0.75 ** (h - 1)))
-        f_rows.append({"timestamp": last_t + timedelta(hours=h), "pred_cl_mg_l": round(cur, 1)})
+        f_rows.append({"horizon_h": h, "timestamp": last_t + timedelta(hours=h), "pred_cl_mg_l": round(cur, 1)})
     return {
         "mode": f"即時阻尼趨勢外推（短序列 n={n}，累積 ≥60 筆自動切換 Random Forest）",
         "future_df": pd.DataFrame(f_rows),
@@ -438,35 +695,167 @@ def forecast_salinity_series(df: pd.DataFrame, horizon_hours: int = 3) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 內建澳門磨刀門水道演示情境
+# 官方當日區間：半日潮汐情境推估 ＋ 歷史公告自動累積
 # ---------------------------------------------------------------------------
-def build_demo_scenario(scenario: str) -> pd.DataFrame:
-    """生成 4 種澳門磨刀門水道情境 CSV（每 10 分鐘一筆，共 24 小時 = 144 筆）。"""
-    rng = np.random.default_rng(42)
-    n = 144
-    now = pd.Timestamp.now().floor("10min")
-    times = pd.date_range(end=now, periods=n, freq="10min")
-    t_h = np.arange(n) / 6.0
-    tide = 1.55 + 0.72 * np.sin(2 * np.pi * t_h / 12.42) + 0.25 * np.sin(2 * np.pi * t_h / 23.93)
-    temp = 21.0 + 0.9 * np.sin(2 * np.pi * (t_h - 8) / 24.0)
+OFFICIAL_HISTORY_PATH = Path("official_salinity_history.csv")
+HISTORY_COLS = ["fetched_at", "low_mg_l", "high_mg_l", "mid_mg_l", "excerpt"]
 
-    if scenario == "情境 1：平水期正常（低鹹度安全）":
-        cl = 38.0 + 18.0 * np.sin(2 * np.pi * (t_h - 0.8) / 12.42) + rng.normal(0, 2.5, n)
-    elif scenario == "情境 2：枯水期大潮鹹潮逼近（即將超標）":
-        cl = 120.0 + 85.0 * np.sin(2 * np.pi * (t_h - 1.0) / 12.42) + 1.1 * t_h + rng.normal(0, 5.0, n)
-    elif scenario == "情境 3：嚴重鹹潮上溯（超過 250 mg/L 警報）":
-        cl = 260.0 + 210.0 * np.sin(2 * np.pi * (t_h - 0.9) / 12.42) + 6.5 * t_h + rng.normal(0, 9.0, n)
+
+def forecast_from_official_range(
+    low_cl: float,
+    high_cl: float,
+    horizon_hours: int = 3,
+    tide_phase: str = "平潮／未知",
+    scenario_mode: str = "tide_band",
+    tide_period_h: float = 12.42,
+) -> dict:
+    """
+    將官方當日低值–高值區間 [low_cl, high_cl] 轉為未來 1–horizon_hours 小時的情境推估。
+    嚴格收斂於官方公告邊界內，明確區別於連續實測時序回歸。
+    """
+    lo = max(0.0, float(min(low_cl, high_cl)))
+    hi = max(lo, float(max(low_cl, high_cl)))
+    mid = 0.5 * (lo + hi)
+    amp = 0.5 * (hi - lo)
+    now_t = pd.Timestamp.now().floor("min")
+    omega = 2.0 * np.pi / float(tide_period_h)
+
+    if scenario_mode == "high_bound":
+        rows = [
+            {
+                "horizon_h": h,
+                "timestamp": now_t + timedelta(hours=h),
+                "pred_cl_mg_l": round(hi, 1),
+                "low_bound": round(mid, 1),
+                "high_bound": round(hi, 1),
+            }
+            for h in range(0, int(horizon_hours) + 1)
+        ]
+        return {
+            "mode": "官方區間保守情境（假設維持當日高值）",
+            "trend_per_h": 0.0,
+            "future_df": pd.DataFrame(rows),
+            "band_note": f"假設濃度維持官方當日高值 {hi:.1f} mg/L，陰影區為中位至高值範圍（{mid:.1f}–{hi:.1f} mg/L）。",
+        }
+
+    phase_map = {
+        "漲潮階段（海水上溯）": (0.0, "漲潮推升：由中位往高值波動"),
+        "高潮轉折前後": (0.5 * np.pi, "高潮轉折：由高值附近緩步回落"),
+        "退潮階段（淡水稀釋）": (np.pi, "退潮稀釋：由中位往低值回落"),
+    }
+
+    if tide_phase in phase_map and amp > 0:
+        phi, phase_desc = phase_map[tide_phase]
+        rows = []
+        for h in range(0, int(horizon_hours) + 1):
+            pred = mid + amp * math.sin(omega * h + phi)
+            half_band = amp * (0.20 + 0.25 * min(1.0, h / 3.0))
+            rows.append({
+                "horizon_h": h,
+                "timestamp": now_t + timedelta(hours=h),
+                "pred_cl_mg_l": round(pred, 1),
+                "low_bound": round(max(lo, pred - half_band), 1),
+                "high_bound": round(min(hi, pred + half_band), 1),
+            })
+        fdf = pd.DataFrame(rows)
+        trend_1h = round(float(fdf.loc[1, "pred_cl_mg_l"] - fdf.loc[0, "pred_cl_mg_l"]), 1) if len(fdf) > 1 else 0.0
+        return {
+            "mode": f"官方區間 × 半日潮汐情境推估（{phase_desc}）",
+            "trend_per_h": trend_1h,
+            "future_df": fdf,
+            "band_note": f"依半日潮週期（{tide_period_h} 小時）在官方區間 {lo:.1f}–{hi:.1f} mg/L 內推演，屬情境估計，非實測回歸。",
+        }
+
+    rows = [
+        {
+            "horizon_h": h,
+            "timestamp": now_t + timedelta(hours=h),
+            "pred_cl_mg_l": round(mid, 1),
+            "low_bound": round(lo, 1),
+            "high_bound": round(hi, 1),
+        }
+        for h in range(0, int(horizon_hours) + 1)
+    ]
+    return {
+        "mode": "官方區間中位情境（未知潮汐相位，保留全區間不確定性）",
+        "trend_per_h": 0.0,
+        "future_df": pd.DataFrame(rows),
+        "band_note": f"未指定漲退潮，中心線取中位 {mid:.1f} mg/L、陰影涵蓋完整區間 {lo:.1f}–{hi:.1f} mg/L；切換上方「目前潮汐階段」可模擬波動曲線。",
+    }
+
+
+def _load_official_history() -> pd.DataFrame:
+    if isinstance(st.session_state.get("official_history_df"), pd.DataFrame):
+        return st.session_state["official_history_df"].copy()
+    if OFFICIAL_HISTORY_PATH.exists():
+        try:
+            df = pd.read_csv(OFFICIAL_HISTORY_PATH)
+            if set(HISTORY_COLS).issubset(df.columns):
+                df = df[HISTORY_COLS].copy()
+                st.session_state["official_history_df"] = df
+                return df.copy()
+        except Exception:
+            pass
+    empty = pd.DataFrame(columns=HISTORY_COLS)
+    st.session_state["official_history_df"] = empty
+    return empty.copy()
+
+
+def _record_official_snapshot(low_cl: float, high_cl: float, fetched_at: str, excerpt: str) -> None:
+    lo = round(float(min(low_cl, high_cl)), 1)
+    hi = round(float(max(low_cl, high_cl)), 1)
+    mid = round(0.5 * (lo + hi), 1)
+    hist = _load_official_history()
+    day_key = str(fetched_at)[:10]
+
+    # 同一天且數值相同只更新時間戳，避免連按按鈕製造假趨勢
+    if not hist.empty:
+        last_idx = hist.index[-1]
+        same_day = str(hist.loc[last_idx, "fetched_at"])[:10] == day_key
+        same_val = (
+            abs(float(hist.loc[last_idx, "low_mg_l"]) - lo) < 0.05
+            and abs(float(hist.loc[last_idx, "high_mg_l"]) - hi) < 0.05
+        )
+        if same_day and same_val:
+            hist.loc[last_idx, "fetched_at"] = fetched_at
+            hist.loc[last_idx, "excerpt"] = excerpt
+        else:
+            hist = pd.concat(
+                [hist, pd.DataFrame([{"fetched_at": fetched_at, "low_mg_l": lo, "high_mg_l": hi, "mid_mg_l": mid, "excerpt": excerpt}])],
+                ignore_index=True,
+            )
     else:
-        cl = 55.0 + 20.0 * np.sin(2 * np.pi * (t_h - 0.8) / 12.42) + rng.normal(0, 3.0, n)
-        cl[-1] = 890.0
-        cl[-12:-10] = np.nan
+        hist = pd.DataFrame([{"fetched_at": fetched_at, "low_mg_l": lo, "high_mg_l": hi, "mid_mg_l": mid, "excerpt": excerpt}])
 
-    return pd.DataFrame({
-        "timestamp": times,
-        "cl_mg_l": np.round(np.clip(cl, 5.0, 5000.0), 1),
-        "water_level": np.round(tide, 2),
-        "temperature": np.round(temp, 1),
-    })
+    st.session_state["official_history_df"] = hist
+    try:
+        hist.to_csv(OFFICIAL_HISTORY_PATH, index=False, encoding="utf-8-sig")
+    except Exception:
+        pass
+
+
+def _cb_load_official_history_to_table(metric_col: str = "high_mg_l") -> None:
+    hist = _load_official_history()
+    if hist.empty:
+        return
+    metric_name = "每日高值" if metric_col == "high_mg_l" else "每日中位值"
+    rows = [
+        {
+            "時間／測點": str(r["fetched_at"]),
+            "實測數值": float(r[metric_col]),
+            "水溫 (°C)": 20.0,
+            "距河口距離 (km, 選填)": np.nan,
+        }
+        for _, r in hist.iterrows()
+    ]
+    _set_table_state(
+        pd.DataFrame(rows, columns=TABLE_COLUMNS),
+        f"累積官方公告歷史（{metric_name}，共 {len(rows)} 筆）",
+        unit="mg/L (氯化物 Cl⁻)",
+        is_range_snapshot=False,
+        banner=f"已載入 {len(rows)} 筆累積官方公告歷史（{metric_name}），已切換為連續時序趨勢預測。",
+        kind="success",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +865,7 @@ def build_demo_scenario(scenario: str) -> pd.DataFrame:
 def fetch_macao_raw_water_salinity() -> dict:
     """抓取澳門海事及水務局原水鹹度公告，支援跨行正則解析。"""
     url = "https://www.marine.gov.mo/subpage.aspx?a_id=1706254888"
+    ts_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     try:
         resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
         resp.raise_for_status()
@@ -487,15 +877,16 @@ def fetch_macao_raw_water_salinity() -> dict:
             m = re.search(r"(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text)
         if m:
             low, high = float(m.group(1)), float(m.group(2))
-            return {"ok": True, "low": low, "high": high, "excerpt": m.group(0), "url": url}
-        return {"ok": False, "error": "已連線官網，但頁面文字格式變更，請點擊官方連結核對。", "url": url}
+            if low > high:
+                low, high = high, low
+            return {"ok": True, "low": low, "high": high, "excerpt": m.group(0), "url": url, "fetched_at": ts_str}
+        return {"ok": False, "error": "已連線官網，但頁面文字格式變更，請點擊官方連結核對。", "url": url, "fetched_at": ts_str}
     except Exception as exc:
-        return {"ok": False, "error": f"暫無法連線澳門海事局官網（{type(exc).__name__}），可改用手動輸入或情境測試。", "url": url}
+        return {"ok": False, "error": f"暫無法連線澳門海事局官網（{type(exc).__name__}）。", "url": url, "fetched_at": ts_str}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_hko_tide() -> pd.DataFrame:
-    """抓取香港天文台實時潮汐 CSV（珠江口東側參考）。"""
     url = "https://data.weather.gov.hk/weatherAPI/hko_data/tide/ALL_tc.csv"
     try:
         resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
@@ -508,13 +899,12 @@ def fetch_hko_tide() -> pd.DataFrame:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_cloud_csv(url: str) -> dict:
-    """安全讀取 LoRaWAN/TTN 寫入之公開雲端 CSV（ThingSpeak / Supabase 等）。"""
     clean_url = url.strip()
     parsed = urlparse(clean_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return {"ok": False, "error": "請輸入有效的 http:// 或 https:// 公開 CSV 網址。"}
     try:
-        resp = requests.get(clean_url, timeout=8, headers={"User-Agent": "BoZhiFu-WebApp/2.0"})
+        resp = requests.get(clean_url, timeout=8, headers={"User-Agent": "BoZhiFu-WebApp/3.0"})
         resp.raise_for_status()
         if len(resp.content) > 5 * 1024 * 1024:
             return {"ok": False, "error": "回應檔案超過 5 MB 上限，請縮小查詢筆數（如 results=144）。"}
@@ -528,7 +918,7 @@ def fetch_cloud_csv(url: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 雙能源動態功耗計算與 30 天混合天氣模擬（對齊 run_30day_simulation.py）
+# 雙能源動態功耗計算與 30 天混合天氣模擬（保留原版）
 # ---------------------------------------------------------------------------
 RADIO_PROFILES = {
     "BLE 低功耗藍牙 (近岸 / 泳池)": {"tx_ma": 22.0, "tx_s": 0.25, "idle_note": "極低功耗，適合近岸中繼或泳池"},
@@ -545,7 +935,6 @@ def compute_power_table(
     use_power_gating: bool,
     voltage_v: float = 3.3,
 ) -> pd.DataFrame:
-    """根據選擇的無線模組動態重算 A/B/C 三種上傳策略的真實日耗電（mWh 與 J）。"""
     prof = RADIO_PROFILES[module_name]
     samples_per_day = int(1440 / sample_interval_min)
     standby_ma = 0.000035 if use_power_gating else 0.500
@@ -590,7 +979,6 @@ def _daily_wave_mwh(h_m: float, rel_ratio: float, deadband_m: float, eta_total: 
 
 @st.cache_data(show_spinner=False)
 def run_30day_benchmark_simulation() -> pd.DataFrame:
-    """重現專案 30 天澳門河口混合天氣基準模擬（V1.0 / V1.1 / V2.0）。"""
     rng = np.random.default_rng(2026)
     load_v10, load_v11, load_v20 = 59.47, 5.22, 12.39
     cap_v10, cap_v11, cap_v20 = 1850.0, 120.0, 7400.0
@@ -638,35 +1026,202 @@ def render_kpi(col, label: str, value: str, sub: str = "") -> None:
     )
 
 
-def _apply_single_to_tab1(cl_val: float, note: str) -> None:
-    st.session_state["tab1_mode"] = MODE_SINGLE
-    st.session_state["single_unit"] = "mg/L (氯化物 Cl⁻)"
-    st.session_state["single_val_in"] = float(cl_val)
-    st.session_state["import_banner"] = note
+# ---------------------------------------------------------------------------
+# Session State 初始化與按鈕回呼（避免 widget 狀態衝突）
+# ---------------------------------------------------------------------------
+def _init_state() -> None:
+    defaults = {
+        "cl_threshold": DEFAULT_CL_LIMIT,
+        "input_unit": "mg/L (氯化物 Cl⁻)",
+        "active_tide_phase": "平潮／未知",
+        "editor_version": 0,
+        "table_source_label": "內建預設時序範例（可直接修改）",
+        "table_focus_mode": "最新一筆（表格最後一列）",
+        "range_snapshot_sig": None,
+        "cloud_wl_map": None,
+        "horizon_h": 3,
+        "fallback_interval_min": 15,
+        "enable_spike_guard": True,
+        "import_banner": None,
+        "import_banner_kind": "info",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+    if "input_df" not in st.session_state:
+        st.session_state["input_df"] = make_default_input_df()
 
 
-def _apply_cloud_to_tab1() -> None:
-    st.session_state["tab1_mode"] = MODE_SERIES
-    st.session_state["series_source"] = SRC_CLOUD
-    st.session_state["import_banner"] = "已切換至 Tab 2 讀取的雲端硬體數據，請檢視下方診斷與趨勢預測。"
+def _set_table_state(
+    df: pd.DataFrame,
+    source_label: str,
+    unit: str = "mg/L (氯化物 Cl⁻)",
+    tide_phase: str = "平潮／未知",
+    is_range_snapshot: bool = False,
+    cloud_wl_map: dict[str, float] | None = None,
+    banner: str | None = None,
+    kind: str = "success",
+) -> None:
+    clean = df[TABLE_COLUMNS].copy().reset_index(drop=True)
+    st.session_state["input_df"] = clean
+    st.session_state["input_unit"] = unit
+    st.session_state["table_source_label"] = source_label
+    st.session_state["active_tide_phase"] = tide_phase
+    st.session_state["range_snapshot_sig"] = _df_signature(clean) if is_range_snapshot else None
+    st.session_state["cloud_wl_map"] = cloud_wl_map
+    st.session_state["editor_version"] += 1
+    if banner:
+        st.session_state["import_banner"] = banner
+        st.session_state["import_banner_kind"] = kind
 
+
+def _cb_load_official_data(force_refresh: bool = True) -> None:
+    if force_refresh:
+        fetch_macao_raw_water_salinity.clear()
+    macao = fetch_macao_raw_water_salinity()
+    if macao["ok"]:
+        low, high = float(macao["low"]), float(macao["high"])
+        _record_official_snapshot(low, high, macao["fetched_at"], macao["excerpt"])
+        if abs(high - low) < 0.05:
+            rows = [{"時間／測點": f"澳門海事局公告 ({macao['fetched_at']})", "實測數值": high, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan}]
+            is_range = False
+        else:
+            rows = [
+                {"時間／測點": f"澳門海事局公告・低值 ({macao['fetched_at']})", "實測數值": low, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan},
+                {"時間／測點": f"澳門海事局公告・高值 ({macao['fetched_at']})", "實測數值": high, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan},
+            ]
+            is_range = True
+        _set_table_state(
+            pd.DataFrame(rows, columns=TABLE_COLUMNS),
+            f"澳門海事局即時公告：{macao['excerpt']}",
+            is_range_snapshot=is_range,
+            banner=f"已即時抓取澳門海事及水務局原水鹹度公告：{macao['excerpt']}（已填入表格）。",
+            kind="success",
+        )
+    else:
+        _set_table_state(
+            make_offline_official_demo_df(),
+            "離線參考範例（非即時官方數據）",
+            is_range_snapshot=True,
+            banner=f"{macao['error']} 已暫時載入「離線參考範例值 (80 / 210 mg/L)」供操作測試，非即時官方數據。",
+            kind="warning",
+        )
+
+
+def _cb_reset_table() -> None:
+    _set_table_state(
+        make_single_row_df(),
+        "手動輸入",
+        is_range_snapshot=False,
+        cloud_wl_map=None,
+        banner="已重置表格為預設單列範例（若要預測未來幾小時，請按表格「＋」至少填入 2 筆讀數）。",
+        kind="info",
+    )
+
+
+def _cb_apply_macao_from_tab2(macao: dict) -> None:
+    low, high = float(macao["low"]), float(macao["high"])
+    _record_official_snapshot(low, high, macao["fetched_at"], macao["excerpt"])
+    if abs(high - low) < 0.05:
+        rows = [{"時間／測點": f"澳門海事局公告 ({macao['fetched_at']})", "實測數值": high, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan}]
+        is_range = False
+    else:
+        rows = [
+            {"時間／測點": f"澳門海事局公告・低值 ({macao['fetched_at']})", "實測數值": low, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan},
+            {"時間／測點": f"澳門海事局公告・高值 ({macao['fetched_at']})", "實測數值": high, "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan},
+        ]
+        is_range = True
+    _set_table_state(
+        pd.DataFrame(rows, columns=TABLE_COLUMNS),
+        f"澳門海事局即時公告：{macao['excerpt']}",
+        is_range_snapshot=is_range,
+        banner=f"已由 Tab 2 帶入澳門海事局公告（{macao['excerpt']}）至 Tab 1 表格。",
+        kind="success",
+    )
+
+
+def _cb_apply_cloud_to_tab1() -> None:
+    parsed = st.session_state.get("cloud_parsed_df")
+    if parsed is None or parsed.empty:
+        return
+    # 若存在同分鐘多筆紀錄則保留秒數
+    has_dup_min = parsed["timestamp"].dt.strftime("%Y-%m-%d %H:%M").duplicated().any()
+    ts_fmt = "%Y-%m-%d %H:%M:%S" if has_dup_min else "%Y-%m-%d %H:%M"
+
+    rows = []
+    wl_map = {}
+    for _, r in parsed.iterrows():
+        ts = pd.Timestamp(r["timestamp"])
+        ts_str = ts.strftime(ts_fmt)
+        temp_val = float(r["temperature"]) if "temperature" in parsed.columns and _is_valid_num(r.get("temperature")) else 25.0
+        cl_val = float(r["cl_mg_l"]) if _is_valid_num(r.get("cl_mg_l")) else np.nan
+        rows.append({
+            "時間／測點": ts_str,
+            "實測數值": cl_val,
+            "水溫 (°C)": temp_val,
+            "距河口距離 (km, 選填)": np.nan,
+        })
+        if "water_level" in parsed.columns and _is_valid_num(r.get("water_level")):
+            wl_map[ts.strftime("%Y-%m-%d %H:%M:%S")] = float(r["water_level"])
+            wl_map[ts.strftime("%Y-%m-%d %H:%M")] = float(r["water_level"])
+
+    auto_tide = "平潮／未知"
+    if "water_level" in parsed.columns and parsed["water_level"].dropna().shape[0] >= 4:
+        wl_clean = parsed["water_level"].dropna()
+        wl_diff = float(wl_clean.iloc[-1] - wl_clean.iloc[-4])
+        auto_tide = "漲潮階段（海水上溯）" if wl_diff > 0.04 else ("退潮階段（淡水稀釋）" if wl_diff < -0.04 else "高潮轉折前後")
+
+    _set_table_state(
+        pd.DataFrame(rows, columns=TABLE_COLUMNS),
+        f"雲端硬體 CSV（Tab 2，共 {len(rows)} 筆）",
+        unit="mg/L (氯化物 Cl⁻)",
+        tide_phase=auto_tide,
+        is_range_snapshot=False,
+        cloud_wl_map=wl_map if wl_map else None,
+        banner=f"已將 Tab 2 讀取的雲端硬體數據（{len(rows)} 筆）寫入 Tab 1 表格；若有效筆數 ≥60 筆將自動啟用 Random Forest 預測。",
+        kind="success",
+    )
+
+
+def _cb_reset_threshold() -> None:
+    st.session_state["cl_threshold"] = DEFAULT_CL_LIMIT
+
+
+_init_state()
 
 # ---------------------------------------------------------------------------
-# 側邊欄（精簡全域設定）
+# 側邊欄（精簡＋白話說明「鹹潮警戒標準設定」）
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### ⚙️ 鹹潮警戒標準設定")
+    st.caption("決定氯化物高到多少就亮黃／橙／紅燈的統一標準線；調整後全站 3 個分頁同步重算。")
     cl_threshold = st.number_input(
         "飲用水原水氯化物限值 (mg/L)",
         min_value=20.0,
         max_value=2000.0,
-        value=250.0,
         step=10.0,
+        key="cl_threshold",
         help="澳門與國家《生活飲用水衛生標準》及 WHO 建議氯化物限值為 250 mg/L。",
     )
     eq_psu = cl_to_psu(cl_threshold)
     eq_ec25 = psu_to_ec25(eq_psu)
-    st.caption(f"等效實用鹽度：**{eq_psu:.3f} PSU**（EC25 ≈ **{eq_ec25:.3f} mS/cm**）")
+    eq_nacl_gl = cl_threshold / (1000.0 * NACL_CL_RATIO)
+    st.caption(
+        f"等效換算：**{eq_psu:.3f} PSU** ｜ EC25 ≈ **{eq_ec25:.3f} mS/cm** ｜ 食鹽約 **{eq_nacl_gl:.2f} g/L**"
+    )
+
+    st.markdown(
+        f"""
+        <div style="font-size:0.80rem;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:8px 10px;margin:4px 0 8px 0;line-height:1.55;">
+          🟢 <b>正常（安全）</b>：&lt; {cl_threshold*0.6:.0f} mg/L（風險 0–39）<br>
+          🟡 <b>注意（逼近）</b>：{cl_threshold*0.6:.0f}–{cl_threshold-0.1:.1f} mg/L（風險 40–64）<br>
+          🟠 <b>警戒（超標）</b>：{cl_threshold:.0f}–{cl_threshold*2-0.1:.1f} mg/L（風險 65–84）<br>
+          🔴 <b>危險（嚴重）</b>：≥ {cl_threshold*2:.0f} mg/L（風險 85–100）
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.button("↺ 恢復預設標準 (250 mg/L)", on_click=_cb_reset_threshold, **_stretch_kwargs(st.button))
 
     st.divider()
     with st.expander("🔗 官方公開數據來源（參考連結）", expanded=False):
@@ -689,8 +1244,8 @@ st.markdown(
     """
     <div class="hero-banner">
       <h2 style="margin:0;color:#0F172A;">🌊 波智浮｜澳門河口鹹潮診斷與雙能源平台</h2>
-      <div style="color:#475569;font-size:0.92rem;margin-top:4px;">
-        輸入鹽度／電導率或串接 LoRaWAN 雲端資料，3 秒完成水道鹹潮分級與 AI 預測 ｜ 硬體穩態 GM = +5.47 cm・浮力儲備 2.32×
+      <div style="color:#475569;font-size:0.90rem;margin-top:3px;">
+        全站統一門檻與評分公式（健康指數 = 100 − 風險指數），以表格輸入整合即時診斷、未來 1–6 小時趨勢預測與 LoRaWAN 雲端串接
       </div>
     </div>
     """,
@@ -698,489 +1253,667 @@ st.markdown(
 )
 
 tab1, tab2, tab3 = st.tabs([
-    "🎯 1. 鹹潮即時診斷與預測（核心）",
+    "🎯 1. 鹹潮即時診斷與未來預測（核心）",
     "📡 2. 官方數據與硬體雲端串接",
     "⚡ 3. 波智浮雙能源與省電評估",
 ])
 
 # ===========================================================================
-# TAB 1: 核心閉環 — 輸入鹽度數據／雲端數據 → 立即分析水道鹹潮情況
+# TAB 1: 單一輸入方式（可編輯表格＋一鍵官方測試）＋ 未來 1–6 小時預測
 # ===========================================================================
 with tab1:
+    top_status_container = st.container()
+
     if st.session_state.get("import_banner"):
-        st.info(f"ℹ️ {st.session_state.pop('import_banner')}")
+        b_msg = st.session_state.pop("import_banner")
+        b_kind = st.session_state.pop("import_banner_kind", "info")
+        if b_kind == "success":
+            st.success(f"✅ {b_msg}")
+        elif b_kind == "warning":
+            st.warning(f"⚠️ {b_msg}")
+        else:
+            st.info(f"ℹ️ {b_msg}")
 
-    input_mode = st.radio(
-        "選擇資料輸入方式（支援單筆快查、多測點／時序貼入、CSV 或雲端浮球數據）：",
-        [MODE_SINGLE, MODE_MULTI, MODE_SERIES],
-        horizontal=True,
-        key="tab1_mode",
-    )
+    col_tbl, col_btn = st.columns([3.5, 1.35], gap="medium")
 
-    # ---------------- 模式 1：單筆即時快查 ----------------
-    if input_mode == MODE_SINGLE:
-        c_in1, c_in2, c_in3, c_in4 = st.columns([1.3, 1.1, 1.0, 1.1])
-        with c_in1:
-            unit = st.selectbox(
-                "輸入指標與單位",
-                ["mg/L (氯化物 Cl⁻)", "PSU (實用鹽度 / ‰)", "mS/cm (電導率 EC)", "µS/cm (電導率 EC)"],
-                key="single_unit",
+    with col_tbl:
+        u_col1, u_col2 = st.columns([1.15, 1.15])
+        with u_col1:
+            unit = st.selectbox("表格「實測數值」單位", UNIT_OPTIONS, key="input_unit")
+        with u_col2:
+            tide_in = st.selectbox("目前潮汐階段（選填，全表共用）", TIDE_OPTIONS, key="active_tide_phase")
+
+        st.caption(
+            "雙擊儲存格直接修改，按表格底部「＋」可新增多筆；若於「時間／測點」填入時刻（例如 `10:00`、`11:00` 或 `2027-01-02 10:00`），系統會自動依真實時間軸進行未來 1–6 小時預測。"
+        )
+        step_val = 1.0 if ("mg/L" in unit or "µS/cm" in unit) else 0.1
+        fmt_val = "%.1f" if ("mg/L" in unit or "µS/cm" in unit) else "%.3f"
+        edited_df = st.data_editor(
+            st.session_state["input_df"],
+            num_rows="dynamic",
+            key=f"tbl_editor_{st.session_state['editor_version']}",
+            column_config={
+                "時間／測點": st.column_config.TextColumn("時間／測點", width="medium"),
+                "實測數值": st.column_config.NumberColumn(
+                    f"實測數值（{unit.split(' ')[0]}）", min_value=0.0, step=step_val, format=fmt_val
+                ),
+                "水溫 (°C)": st.column_config.NumberColumn(
+                    "水溫 (°C)", min_value=0.0, max_value=45.0, step=0.5, format="%.1f", default=22.0
+                ),
+                "距河口距離 (km, 選填)": st.column_config.NumberColumn(
+                    "距河口距離 (km, 選填)", min_value=0.0, max_value=200.0, step=0.5, format="%.1f"
+                ),
+            },
+            **_stretch_kwargs(st.data_editor),
+        )
+
+    with col_btn:
+        st.markdown("**快速操作**")
+        st.button(
+            "📥 用官方資料測試",
+            type="primary",
+            on_click=_cb_load_official_data,
+            kwargs={"force_refresh": True},
+            **_stretch_kwargs(st.button),
+        )
+        st.caption("自動連線澳門海事及水務局原水鹹度公告並填入表格（若無網路則載入離線參考範例並明確標示）。")
+        st.button(
+            "↺ 重置表格",
+            on_click=_cb_reset_table,
+            **_stretch_kwargs(st.button),
+        )
+        st.divider()
+        horizon_h = st.slider("未來預測時長 (小時)", min_value=1, max_value=6, value=3, key="horizon_h")
+        focus_mode = st.radio(
+            "頂部指數顯示對象",
+            ["最新一筆（表格最後一列）", "全表最高風險那一筆"],
+            key="table_focus_mode",
+        )
+
+    # 讀取與換算表格每一列（同時記錄含標籤但數值缺漏的列，供品質提醒）
+    evaluated_rows = []
+    series_rows = []
+    explicit_na_cnt = 0
+    for idx, row in edited_df.iterrows():
+        raw_lbl_obj = row.get("時間／測點")
+        has_raw_lbl = not (raw_lbl_obj is None or (isinstance(raw_lbl_obj, float) and math.isnan(raw_lbl_obj)) or str(raw_lbl_obj).strip() == "")
+        raw_lbl = str(raw_lbl_obj).strip() if has_raw_lbl else ""
+        raw_val = row.get("實測數值")
+        temp_c = float(row.get("水溫 (°C)")) if _is_valid_num(row.get("水溫 (°C)")) else 25.0
+        dist_km = float(row.get("距河口距離 (km, 選填)")) if _is_valid_num(row.get("距河口距離 (km, 選填)")) else None
+        label = raw_lbl if has_raw_lbl else f"樣本 {idx + 1}"
+
+        if not _is_valid_num(raw_val):
+            # 只有當該列確實有填寫時間／測點標籤時才視為缺漏讀數（避免按「＋」尚未打字就誤報）
+            if has_raw_lbl:
+                explicit_na_cnt += 1
+                series_rows.append({"raw_label": raw_lbl, "label": label, "cl_mg_l": np.nan})
+            continue
+
+        # ===== [補完區塊：依第 1–1200 行既有函式與狀態介面補寫，銜接原檔第 1200 行之後] =====
+        conv = convert_any_input(float(raw_val), unit, temp_c)
+        series_rows.append({"raw_label": raw_lbl, "label": label, "cl_mg_l": conv["cl_mg_l"]})
+        evaluated_rows.append({
+            "時間／測點": label,
+            "raw_label": raw_lbl,
+            "輸入數值": float(raw_val),
+            "水溫 (°C)": round(temp_c, 1),
+            "距河口距離 (km)": dist_km,
+            "實測氯化物 Cl⁻ (mg/L)": conv["cl_mg_l"],
+            "實用鹽度 (PSU)": conv["psu"],
+            "EC25 (mS/cm)": conv["ec25_ms_cm"],
+            "below_pss78_limit": conv["below_pss78_limit"],
+        })
+
+    with st.expander("🛠️ 進階時序與突變檢查設定", expanded=False):
+        adv_c1, adv_c2 = st.columns(2)
+        with adv_c1:
+            fallback_interval_min = int(
+                st.number_input(
+                    "未填標準時間時的預設採樣間隔 (分鐘)",
+                    min_value=1,
+                    max_value=180,
+                    step=5,
+                    key="fallback_interval_min",
+                )
             )
-        with c_in2:
-            if "single_val_in" not in st.session_state:
-                st.session_state["single_val_in"] = 45.0
-            val_in = st.number_input("實測數值", min_value=0.0, step=0.1, format="%.3f", key="single_val_in")
-        with c_in3:
-            temp_in = st.number_input("水溫 (°C)", min_value=0.0, max_value=45.0, value=22.0, step=0.5)
-        with c_in4:
-            tide_in = st.selectbox("目前潮汐階段（選填）", ["漲潮階段（海水上溯）", "高潮轉折前後", "退潮階段（淡水稀釋）", "平潮／未知"])
+        with adv_c2:
+            enable_spike_guard = st.checkbox(
+                "啟用單步異常跳變保護（待複核防誤判）",
+                key="enable_spike_guard",
+            )
 
-        conv = convert_any_input(val_in, unit, temp_in)
-        diag = classify_saltwater_intrusion(
-            cl_mg_l=conv["cl_mg_l"],
-            cl_limit=cl_threshold,
-            trend_cl_per_h=0.0,
-            tide_phase=tide_in,
-        )
-
-        st.markdown(
-            f"""
-            <div class="status-card" style="background:{diag['bg']};border-left-color:{diag['color']};">
-              <div style="font-size:1.25rem;font-weight:800;color:{diag['color']};">
-                {diag['icon']} {diag['level']} ｜ 鹹潮綜合風險指數：{diag['score']} / 100
-              </div>
-              <div style="margin-top:6px;font-size:0.98rem;">{diag['summary']}</div>
-              <div style="margin-top:6px;font-size:0.92rem;color:#334155;">
-                <strong>取水評估：</strong>{diag['water_intake']} ｜ <strong>建議措施：</strong>{diag['action']}
-              </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        k1, k2, k3, k4 = st.columns(4)
-        render_kpi(k1, "估算氯離子 Cl⁻", f"{conv['cl_mg_l']:.1f} mg/L", f"警示閾值：{cl_threshold:.0f} mg/L")
-        render_kpi(k2, "實用鹽度 (PSS-78)", f"{conv['psu']:.3f} PSU", "低於 2 PSU 採微鹹水修正" if conv["below_pss78_limit"] else "標準 PSS-78 區間")
-        render_kpi(k3, "25°C 標準電導率 EC25", f"{conv['ec25_ms_cm']:.3f} mS/cm", f"實測水溫 {temp_in:.1f}°C 已補償")
-        render_kpi(k4, "距超標安全餘裕", f"{cl_threshold - conv['cl_mg_l']:+.1f} mg/L", "正值安全 / 負值已超標")
-
-        st.caption("⚠️ 科學提醒：單點單次讀數僅反映該測點當下鹹淡程度；若要判斷整條水道「鹹潮上溯速度與空間界線」，請切換上方模式 ② 或 ③。")
-
-    # ---------------- 模式 2：多筆時序／上中下游多站分析 ----------------
-    elif input_mode == MODE_MULTI:
-        sub_type = st.radio(
-            "分析維度：",
-            ["水道縱向多站剖析（下游→上游鹹界）", "單站多筆連續輸入（即時計算上升速率與預測）"],
-            horizontal=True,
-        )
-        if sub_type.startswith("水道縱向"):
-            st.caption("可直接修改下方表格中各取水口／測站的實測氯化物濃度，即時估算鹹界位置（km）：")
-            default_stations = pd.DataFrame({
-                "測站名稱": ["河口外圍（下游）", "廣昌泵站（中下游）", "平崗泵站（中游）", "竹洲頭泵站（上游）"],
-                "距河口距離 (km)": [2.0, 12.0, 26.0, 42.0],
-                "實測氯化物 Cl⁻ (mg/L)": [680.0, 310.0, 145.0, 42.0],
-            })
-            edited_st = st.data_editor(default_stations, num_rows="dynamic", **_stretch_kwargs(st.data_editor))
-            valid_st = edited_st.dropna(subset=["距河口距離 (km)", "實測氯化物 Cl⁻ (mg/L)"])
-            if len(valid_st) > 0:
-                valid_st = valid_st.sort_values("距河口距離 (km)")
-                max_row = valid_st.loc[valid_st["實測氯化物 Cl⁻ (mg/L)"].idxmax()]
-                over_cnt = int((valid_st["實測氯化物 Cl⁻ (mg/L)"] >= cl_threshold).sum())
-                front_km, front_msg = estimate_salinity_front_km(valid_st, cl_threshold)
-                diag = classify_saltwater_intrusion(float(max_row["實測氯化物 Cl⁻ (mg/L)"]), cl_limit=cl_threshold)
-
-                st.markdown(
-                    f"""
-                    <div class="status-card" style="background:{diag['bg']};border-left-color:{diag['color']};">
-                      <div style="font-size:1.15rem;font-weight:800;color:{diag['color']};">
-                        {diag['icon']} 水道多站縱向診斷：{over_cnt} / {len(valid_st)} 站達限值（最高：{max_row['測站名稱']} {max_row['實測氯化物 Cl⁻ (mg/L)']:.1f} mg/L）
-                      </div>
-                      <div style="margin-top:4px;font-size:0.93rem;"><strong>鹹界評估：</strong>{front_msg} ｜ {diag['action']}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                fig_sp = go.Figure()
-                fig_sp.add_trace(go.Scatter(
-                    x=valid_st["距河口距離 (km)"],
-                    y=valid_st["實測氯化物 Cl⁻ (mg/L)"],
-                    mode="lines+markers+text",
-                    text=valid_st["測站名稱"],
-                    textposition="top center",
-                    line=dict(color="#2A82C9", width=3),
-                    marker=dict(size=10),
-                    name="實測氯化物",
-                ))
-                fig_sp.add_hline(y=cl_threshold, line_dash="dash", line_color="#DC2626", annotation_text=f"飲水原水限值 ({cl_threshold:.0f} mg/L)")
-                if front_km is not None:
-                    fig_sp.add_vline(x=front_km, line_dash="dot", line_color="#D97706", annotation_text=f"推估鹹界 {front_km:.1f} km")
-                fig_sp.update_layout(height=360, xaxis_title="距河口距離（km，越右越靠上游）", yaxis_title="氯化物 Cl⁻ (mg/L)", margin=dict(t=30, b=40))
-                st.plotly_chart(fig_sp, **_stretch_kwargs(st.plotly_chart))
-        else:
-            st.caption("直接修改或貼入最近幾筆監測紀錄（至少 2 筆），系統將自動推算每小時上升速率與未來趨勢：")
-            now_ts = pd.Timestamp.now().floor("30min")
-            default_ts = pd.DataFrame({
-                "timestamp": [now_ts - timedelta(minutes=30 * i) for i in reversed(range(6))],
-                "cl_mg_l": [85.0, 110.0, 145.0, 185.0, 220.0, 258.0],
-            })
-            edited_ts = st.data_editor(default_ts, num_rows="dynamic", **_stretch_kwargs(st.data_editor))
-            edited_ts["timestamp"] = pd.to_datetime(edited_ts["timestamp"], errors="coerce")
-            edited_ts["cl_mg_l"] = pd.to_numeric(edited_ts["cl_mg_l"], errors="coerce")
-            edited_ts = edited_ts.dropna(subset=["timestamp", "cl_mg_l"]).sort_values("timestamp")
-            if len(edited_ts) >= 2:
-                horizon_m2 = st.slider("趨勢預測時長（小時）", 1, 6, 3, key="horizon_m2")
-                fc = forecast_salinity_series(edited_ts, horizon_hours=horizon_m2)
-                latest_cl = float(edited_ts["cl_mg_l"].iloc[-1])
-                diag = classify_saltwater_intrusion(latest_cl, cl_limit=cl_threshold, trend_cl_per_h=fc["trend_per_h"])
-                st.markdown(
-                    f"""
-                    <div class="status-card" style="background:{diag['bg']};border-left-color:{diag['color']};">
-                      <div style="font-size:1.18rem;font-weight:800;color:{diag['color']};">
-                        {diag['icon']} {diag['level']} ｜ 變化速率：{fc['trend_per_h']:+.1f} mg/L·h
-                      </div>
-                      <div style="margin-top:4px;font-size:0.93rem;">{diag['summary']} （{fc['mode']}）</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                fig_t = go.Figure()
-                fig_t.add_trace(go.Scatter(x=edited_ts["timestamp"], y=edited_ts["cl_mg_l"], mode="lines+markers", name="輸入實測值", line=dict(color="#2A82C9", width=2.5)))
-                if not fc["future_df"].empty:
-                    conn_x = [edited_ts["timestamp"].iloc[-1]] + list(fc["future_df"]["timestamp"])
-                    conn_y = [latest_cl] + list(fc["future_df"]["pred_cl_mg_l"])
-                    fig_t.add_trace(go.Scatter(x=conn_x, y=conn_y, mode="lines+markers", name=f"未來 {horizon_m2} 小時趨勢預測", line=dict(color="#E67E22", dash="dash", width=2.5)))
-                fig_t.add_hline(y=cl_threshold, line_dash="dot", line_color="#DC2626", annotation_text=f"警戒閾值 ({cl_threshold:.0f} mg/L)")
-                fig_t.update_layout(height=340, xaxis_title="時間", yaxis_title="氯化物 Cl⁻ (mg/L)", margin=dict(t=25, b=35))
-                st.plotly_chart(fig_t, **_stretch_kwargs(st.plotly_chart))
-
-    # ---------------- 模式 3：情境演示／CSV 上傳／雲端浮球數據 ----------------
+    if not evaluated_rows:
+        with top_status_container:
+            st.info("目前表格尚無有效數值，請於表格至少填入 1 筆實測讀數，或點擊右側「用官方資料測試」。")
     else:
-        avail_sources = [SRC_DEMO, SRC_UPLOAD]
-        if "cloud_parsed_df" in st.session_state and st.session_state["cloud_parsed_df"] is not None:
-            avail_sources.append(SRC_CLOUD)
-        if st.session_state.get("series_source") not in avail_sources:
-            st.session_state["series_source"] = SRC_DEMO
+        range_sig = st.session_state.get("range_snapshot_sig")
+        is_range_snapshot = bool(range_sig) and (_df_signature(edited_df) == range_sig)
+        if range_sig and not is_range_snapshot:
+            st.session_state["range_snapshot_sig"] = None
 
-        c_src1, c_src2, c_src3 = st.columns([1.15, 1.35, 0.85])
-        with c_src1:
-            src_choice = st.selectbox("資料來源", avail_sources, key="series_source")
-        with c_src3:
-            horizon_h = st.slider("預測時長 (小時)", min_value=1, max_value=6, value=3, key="horizon_m3")
-
-        df_ts = None
-        if src_choice == SRC_DEMO:
-            with c_src2:
-                scenario = st.selectbox(
-                    "一鍵切換磨刀門水道測試情境",
-                    [
-                        "情境 1：平水期正常（低鹹度安全）",
-                        "情境 2：枯水期大潮鹹潮逼近（即將超標）",
-                        "情境 3：嚴重鹹潮上溯（超過 250 mg/L 警報）",
-                        "情境 4：感測器異常單點跳變與缺值保護測試",
-                    ],
-                    index=1,
-                )
-            df_ts = build_demo_scenario(scenario)
-        elif src_choice == SRC_UPLOAD:
-            with c_src2:
-                up_csv = st.file_uploader("上傳實測 CSV（含 timestamp 與 cl_mg_l / salinity / ec）", type=["csv"])
-            if up_csv is not None:
-                try:
-                    raw_df = pd.read_csv(up_csv)
-                    parsed, msg = parse_salinity_dataframe(raw_df)
-                    if parsed is not None:
-                        df_ts = parsed
-                        st.caption(f"✅ {msg}")
-                    else:
-                        st.error(f"CSV 格式錯誤：{msg}")
-                except Exception as exc:
-                    st.error(f"無法讀取 CSV（{type(exc).__name__}），請確認檔案編碼與欄位格式。")
-            else:
-                st.info("請上傳 CSV 檔案，或切換至「內建磨刀門測試情境」／先到 Tab 2 讀取雲端硬體數據。")
-        else:
-            with c_src2:
-                st.caption(f"目前使用雲端資料：{st.session_state.get('cloud_parse_msg', '')}")
-            df_ts = st.session_state["cloud_parsed_df"]
-
-        if df_ts is not None and not df_ts.empty:
-            na_cnt = int(df_ts["cl_mg_l"].isna().sum())
-            if na_cnt > 0:
-                st.warning(f"⚠️ 資料品質提醒：偵測到 **{na_cnt} 筆缺漏值**，系統已保留標記而不以插值偽造讀數。")
-
-            valid_cl = df_ts["cl_mg_l"].dropna()
-            if valid_cl.empty:
-                st.error("此資料集所有氯化物／鹽度數值皆為缺值，無法執行診斷與預測。")
-            else:
-                is_spike = len(valid_cl) >= 2 and abs(float(valid_cl.iloc[-1] - valid_cl.iloc[-2])) >= max(250.0, cl_threshold)
-                fc = forecast_salinity_series(df_ts, horizon_hours=horizon_h)
-                latest_cl = float(valid_cl.iloc[-1])
-                pred_1h = float(fc["future_df"]["pred_cl_mg_l"].iloc[0]) if not fc["future_df"].empty else latest_cl
-
-                tide_phase = "平潮／未知"
-                if "water_level" in df_ts.columns and len(df_ts["water_level"].dropna()) >= 4:
-                    wl_clean = df_ts["water_level"].dropna()
-                    wl_diff = float(wl_clean.iloc[-1] - wl_clean.iloc[-4])
-                    tide_phase = "漲潮階段" if wl_diff > 0.04 else ("退潮階段" if wl_diff < -0.04 else "高／低潮轉折前後")
-
-                diag = classify_saltwater_intrusion(
-                    latest_cl,
-                    cl_limit=cl_threshold,
-                    trend_cl_per_h=fc["trend_per_h"],
-                    tide_phase=tide_phase,
-                    is_spike=is_spike,
-                )
-
-                st.markdown(
-                    f"""
-                    <div class="status-card" style="background:{diag['bg']};border-left-color:{diag['color']};">
-                      <div style="font-size:1.22rem;font-weight:800;color:{diag['color']};">
-                        {diag['icon']} {diag['level']} ｜ 綜合風險指數：{diag['score']} / 100
-                      </div>
-                      <div style="margin-top:6px;font-size:0.96rem;">{diag['summary']}</div>
-                      <div style="margin-top:6px;font-size:0.90rem;color:#334155;">
-                        <strong>取水評估：</strong>{diag['water_intake']} ｜ <strong>處置建議：</strong>{diag['action']}
-                      </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                k1, k2, k3, k4 = st.columns(4)
-                render_kpi(k1, "最新實測氯化物 Cl⁻", f"{latest_cl:.1f} mg/L", f"約當鹽度 {cl_to_psu(latest_cl):.3f} PSU")
-                render_kpi(k2, "未來 1 小時預測值", f"{pred_1h:.1f} mg/L", f"變化速率 {fc['trend_per_h']:+.1f} mg/L·h")
-                render_kpi(k3, "目前潮汐相位", tide_phase, "結合潮位變化率判讀")
-                if fc["metrics"]:
-                    m = fc["metrics"]
-                    render_kpi(k4, "AI 預測精度驗證", f"誤差降 {m['improvement_pct']:+.1f}%", f"RF MAE {m['model_mae']} vs 基準 {m['baseline_mae']}")
-                else:
-                    render_kpi(k4, "預測引擎模式", "即時趨勢模式", "累積 ≥60 筆啟用 Random Forest")
-
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(x=df_ts["timestamp"], y=df_ts["cl_mg_l"], mode="lines", name="歷史實測氯化物 (mg/L)", line=dict(color="#2A82C9", width=2.4)))
-                if is_spike:
-                    last_valid_idx = df_ts["cl_mg_l"].last_valid_index()
-                    fig.add_trace(go.Scatter(
-                        x=[df_ts.loc[last_valid_idx, "timestamp"]],
-                        y=[latest_cl],
-                        mode="markers",
-                        name="異常突變點（待複核）",
-                        marker=dict(color="#D97706", size=12, symbol="diamond"),
-                    ))
-                elif not fc["future_df"].empty:
-                    cx = [df_ts["timestamp"].iloc[-1]] + list(fc["future_df"]["timestamp"])
-                    cy = [latest_cl] + list(fc["future_df"]["pred_cl_mg_l"])
-                    fig.add_trace(go.Scatter(
-                        x=cx, y=cy, mode="lines+markers",
-                        name=f"未來 1–{horizon_h} 小時預測",
-                        line=dict(color="#E67E22", dash="dash", width=2.6),
-                        marker=dict(size=8),
-                    ))
-                fig.add_hline(y=cl_threshold, line_dash="dot", line_color="#DC2626", annotation_text=f"飲水原水限值 ({cl_threshold:.0f} mg/L)")
-                fig.add_hline(y=cl_threshold * 0.6, line_dash="dot", line_color="#CA8A04", annotation_text=f"注意門檻 ({cl_threshold * 0.6:.0f} mg/L)")
-                fig.update_layout(height=360, xaxis_title="時間", yaxis_title="氯化物 Cl⁻ (mg/L)", legend=dict(orientation="h", y=1.12), margin=dict(t=35, b=35))
-                st.plotly_chart(fig, **_stretch_kwargs(st.plotly_chart))
-
-                dl1, dl2 = st.columns(2)
-                with dl1:
-                    st.download_button(
-                        "⬇️ 下載目前輸入／範例 CSV",
-                        data=df_ts.to_csv(index=False).encode("utf-8-sig"),
-                        file_name="bozhifu_salinity_data.csv",
-                        mime="text/csv",
-                        **_stretch_kwargs(st.download_button),
-                    )
-                with dl2:
-                    if not fc["future_df"].empty and not is_spike:
-                        st.download_button(
-                            f"⬇️ 下載未來 {horizon_h} 小時預測 CSV",
-                            data=fc["future_df"].to_csv(index=False).encode("utf-8-sig"),
-                            file_name="bozhifu_forecast.csv",
-                            mime="text/csv",
-                            **_stretch_kwargs(st.download_button),
-                        )
-
-    with st.expander("📋 查看警報後五步人工複核標準流程（SOP）", expanded=False):
-        st.markdown(
-            """
-1. **檢查資料品質**：確認感測器是否斷線、缺值、低電量或單點突然跳值。
-2. **儀器複核讀數**：以附近感測器或手持校準電導率／鹽度計複測，必要時人工採樣。
-3. **比對環境背景**：對照澳門海事及水務局同期潮位表、上游降雨與徑流資訊。
-4. **依用途分級通報**：若涉及取水口、養殖或生態區，通知管理人員依現場程序處置。
-5. **記錄複核結果**：登錄警報時間、實測值與是否誤報，作為後續模型校準依據。
-            """
+        df_ts, used_parsed_time, time_note = build_timeseries_from_table_rows(
+            series_rows=series_rows,
+            fallback_interval_min=fallback_interval_min,
+            cloud_wl_map=st.session_state.get("cloud_wl_map"),
         )
+
+        # 單步劇烈跳變檢查（排除範圍快照）
+        is_last_spike = False
+        if enable_spike_guard and (not is_range_snapshot) and len(evaluated_rows) >= 2:
+            prev_cl = float(evaluated_rows[-2]["實測氯化物 Cl⁻ (mg/L)"])
+            last_cl = float(evaluated_rows[-1]["實測氯化物 Cl⁻ (mg/L)"])
+            jump = abs(last_cl - prev_cl)
+            if jump >= max(cl_threshold * 1.5, 300.0) and (jump / max(prev_cl, 20.0)) >= 3.0:
+                is_last_spike = True
+
+        # 預測計算（僅在非範圍快照且未觸發突變保護時執行外推）
+        fc = None
+        trend_for_last = 0.0
+        if (not is_range_snapshot) and (not is_last_spike):
+            fc = forecast_salinity_series(df_ts, horizon_hours=horizon_h)
+            trend_for_last = float(fc["trend_per_h"])
+
+        # 逐列評分
+        scored_rows = []
+        for i, er in enumerate(evaluated_rows):
+            is_latest = (i == len(evaluated_rows) - 1)
+            diag_i = classify_saltwater_intrusion(
+                cl_mg_l=er["實測氯化物 Cl⁻ (mg/L)"],
+                cl_limit=cl_threshold,
+                trend_cl_per_h=trend_for_last if is_latest else 0.0,
+                tide_phase=tide_in,
+                is_spike=(is_last_spike and is_latest),
+            )
+            scored_rows.append({**er, "diag": diag_i})
+
+        if focus_mode == "全表最高風險那一筆":
+            focus_item = max(
+                scored_rows,
+                key=lambda x: (
+                    x["diag"]["score"] if x["diag"]["score"] is not None else -1,
+                    x["實測氯化物 Cl⁻ (mg/L)"],
+                ),
+            )
+        else:
+            focus_item = scored_rows[-1]
+
+        extra_warn = None
+        if explicit_na_cnt > 0:
+            extra_warn = f"表格中有 {explicit_na_cnt} 列含標籤但缺漏數值，已於評分時略過。"
+        elif is_range_snapshot:
+            extra_warn = "目前為官方當日低值–高值區間快照，下方已啟用「官方區間情境推估」；累積多筆不同日期公告或帶入連續 CSV 後可自動切換為實測趨勢預測。"
+
+        temp_note = "微鹹水區平滑估算" if focus_item["below_pss78_limit"] else "PSS-78"
+        render_top_status_block(
+            container=top_status_container,
+            diag=focus_item["diag"],
+            cl_mg_l=focus_item["實測氯化物 Cl⁻ (mg/L)"],
+            psu=focus_item["實用鹽度 (PSU)"],
+            ec25_ms_cm=focus_item["EC25 (mS/cm)"],
+            sample_label=focus_item["時間／測點"],
+            source_label=st.session_state.get("table_source_label", "手動輸入"),
+            cl_threshold=cl_threshold,
+            temp_note=temp_note,
+            extra_warning=extra_warn,
+        )
+
+        # 換算與分級結果表
+        st.markdown("#### 📋 換算與風險分級明細")
+        disp_records = []
+        for item in scored_rows:
+            d = item["diag"]
+            disp_records.append({
+                "時間／測點": item["時間／測點"],
+                "輸入數值": item["輸入數值"],
+                "水溫 (°C)": item["水溫 (°C)"],
+                "氯化物 Cl⁻ (mg/L)": item["實測氯化物 Cl⁻ (mg/L)"],
+                "實用鹽度 (PSU)": item["實用鹽度 (PSU)"],
+                "EC25 (mS/cm)": item["EC25 (mS/cm)"],
+                "風險等級": f"{d['icon']} {d['short']}",
+                "風險指數": "待複核" if d["score"] is None else d["score"],
+                "健康指數": "待複核" if d["health_score"] is None else d["health_score"],
+                "距河口距離 (km)": item["距河口距離 (km)"],
+            })
+        st.dataframe(pd.DataFrame(disp_records), hide_index=True, **_stretch_kwargs(st.dataframe))
+
+        # 未來 1–6 小時預測區
+        st.divider()
+        st.markdown(f"#### 🔮 未來 1–{horizon_h} 小時鹹潮趨勢預測")
+        if is_range_snapshot:
+            cl_vals = [float(r["實測氯化物 Cl⁻ (mg/L)"]) for r in evaluated_rows]
+            low_cl, high_cl = min(cl_vals), max(cl_vals)
+
+            range_mode_label = st.radio(
+                "官方區間推估方式",
+                ["潮汐波動情境（依上方潮汐階段）", "保守上界（維持當日高值）"],
+                horizontal=True,
+                key="official_range_mode",
+            )
+            sc_mode = "tide_band" if range_mode_label.startswith("潮汐") else "high_bound"
+            rfc = forecast_from_official_range(
+                low_cl=low_cl,
+                high_cl=high_cl,
+                horizon_hours=horizon_h,
+                tide_phase=tide_in,
+                scenario_mode=sc_mode,
+            )
+
+            st.caption(f"推估模式：**{rfc['mode']}** ｜ {rfc['band_note']} ｜ 未來 1 小時推估變化率：**{rfc['trend_per_h']:+.1f} mg/L·h**")
+
+            rdf = rfc["future_df"]
+            fig_rg = go.Figure()
+            fig_rg.add_trace(
+                go.Scatter(
+                    x=rdf["timestamp"],
+                    y=rdf["high_bound"],
+                    mode="lines",
+                    line=dict(width=0),
+                    name="可能上界",
+                    showlegend=False,
+                    hovertemplate="%{y:.1f} mg/L<extra>可能上界</extra>",
+                )
+            )
+            fig_rg.add_trace(
+                go.Scatter(
+                    x=rdf["timestamp"],
+                    y=rdf["low_bound"],
+                    mode="lines",
+                    line=dict(width=0),
+                    fill="tonexty",
+                    fillcolor="rgba(217, 95, 2, 0.16)",
+                    name="官方區間可能範圍",
+                    hovertemplate="%{y:.1f} mg/L<extra>可能下界</extra>",
+                )
+            )
+            fig_rg.add_trace(
+                go.Scatter(
+                    x=rdf["timestamp"],
+                    y=rdf["pred_cl_mg_l"],
+                    mode="lines+markers",
+                    name="情境中心推估",
+                    line=dict(color="#D95F02", width=2.5, dash="dash"),
+                    marker=dict(size=7, symbol="diamond"),
+                )
+            )
+            fig_rg.add_hline(y=cl_threshold * 0.6, line_dash="dot", line_color="#CA8A04", annotation_text=f"注意線 {cl_threshold*0.6:.0f}")
+            fig_rg.add_hline(y=cl_threshold, line_dash="dash", line_color="#EA580C", annotation_text=f"超標線 {cl_threshold:.0f}")
+            fig_rg.add_hline(y=cl_threshold * 2.0, line_dash="dot", line_color="#DC2626", annotation_text=f"危險線 {cl_threshold*2:.0f}")
+            fig_rg.update_layout(
+                height=380,
+                margin=dict(l=20, r=20, t=30, b=20),
+                xaxis_title="時間",
+                yaxis_title="氯化物 Cl⁻ (mg/L)",
+                hovermode="x unified",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_rg, **_stretch_kwargs(st.plotly_chart))
+
+            # 輸出未來 +1 ~ +horizon_h 小時明細
+            r_disp = rdf[rdf["horizon_h"] >= 1].copy()
+            r_disp["預測步長"] = r_disp["horizon_h"].apply(lambda h: f"+{h} 小時")
+            r_disp["推估時間"] = r_disp["timestamp"].dt.strftime("%Y-%m-%d %H:%M")
+            r_disp["可能範圍 (mg/L)"] = [f"{lo_v:.1f}–{hi_v:.1f}" for lo_v, hi_v in zip(r_disp["low_bound"], r_disp["high_bound"])]
+            r_disp["上界風險"] = [
+                f"{classify_saltwater_intrusion(v, cl_threshold, 0.0, tide_in)['icon']} "
+                f"{classify_saltwater_intrusion(v, cl_threshold, 0.0, tide_in)['short']}"
+                for v in r_disp["high_bound"]
+            ]
+            r_out = r_disp[["預測步長", "推估時間", "pred_cl_mg_l", "可能範圍 (mg/L)", "上界風險"]].rename(
+                columns={"pred_cl_mg_l": "情境中心值 Cl⁻ (mg/L)"}
+            )
+            st.dataframe(r_out, hide_index=True, **_stretch_kwargs(st.dataframe))
+            st.download_button(
+                "⬇️ 下載官方區間情境推估 CSV",
+                data=r_out.to_csv(index=False).encode("utf-8-sig"),
+                file_name="bozhifu_official_range_forecast.csv",
+                mime="text/csv",
+                key="dl_official_range_fc",
+            )
+
+            # 累積多筆不同日期／數值的官方公告後，提供一鍵載入做真實趨勢預測
+            off_hist = _load_official_history()
+            if len(off_hist) >= 2:
+                st.caption(f"📚 已自動累積 **{len(off_hist)} 筆**官方歷史公告，可一鍵載入進行跨日真實趨勢預測：")
+                hc1, hc2 = st.columns(2)
+                with hc1:
+                    st.button(
+                        "📈 載入官方歷史「每日高值」預測",
+                        on_click=_cb_load_official_history_to_table,
+                        args=("high_mg_l",),
+                        key="btn_load_hist_high",
+                        **_stretch_kwargs(st.button),
+                    )
+                with hc2:
+                    st.button(
+                        "📉 載入官方歷史「每日中位值」預測",
+                        on_click=_cb_load_official_history_to_table,
+                        args=("mid_mg_l",),
+                        key="btn_load_hist_mid",
+                        **_stretch_kwargs(st.button),
+                    )
+            else:
+                st.caption("💡 小提示：切換表格上方「目前潮汐階段」為漲潮／高潮／退潮，圖表會立即切換為對應的半日潮波動推估；持續在不同日期抓取官方公告滿 2 筆後，這裡也會出現一鍵載入歷史趨勢的按鈕。")
+        elif is_last_spike:
+            st.warning("最新一筆觸發單步跳變保護（待複核），已暫停預測。若確認數值真實，可於上方「進階時序與突變檢查設定」關閉保護。")
+        elif fc is None or fc["future_df"].empty:
+            st.info("表格至少需要 2 筆有效讀數才可建立趨勢預測。請按表格下方「＋」新增讀數，或至 Tab 2 帶入雲端／CSV 序列。")
+        else:
+            st.caption(f"預測引擎：**{fc['mode']}** ｜ {time_note} ｜ 近 1 小時估計變化率：**{fc['trend_per_h']:+.1f} mg/L·h**")
+            if fc["metrics"] is not None:
+                m1, m2, m3 = st.columns(3)
+                render_kpi(m1, "AI 回測 MAE", f"±{fc['metrics']['model_mae']:.2f} mg/L", "驗證集（後 20%）")
+                render_kpi(m2, "維持現值基準 MAE", f"±{fc['metrics']['baseline_mae']:.2f} mg/L", "Naive Baseline")
+                render_kpi(m3, "相較基準改善", f"{fc['metrics']['improvement_pct']:+.1f}%", "正值代表優於基準")
+
+            hist_plot = df_ts.dropna(subset=["cl_mg_l"]).copy()
+            fut_df = fc["future_df"].copy()
+
+            fig_fc = go.Figure()
+            fig_fc.add_trace(
+                go.Scatter(
+                    x=hist_plot["timestamp"],
+                    y=hist_plot["cl_mg_l"],
+                    mode="lines+markers",
+                    name="觀測／表格歷史",
+                    line=dict(color="#1F4E79", width=2.5),
+                    marker=dict(size=6),
+                )
+            )
+            conn_x = [hist_plot["timestamp"].iloc[-1]] + list(fut_df["timestamp"])
+            conn_y = [float(hist_plot["cl_mg_l"].iloc[-1])] + list(fut_df["pred_cl_mg_l"])
+            fig_fc.add_trace(
+                go.Scatter(
+                    x=conn_x,
+                    y=conn_y,
+                    mode="lines+markers",
+                    name="未來預測",
+                    line=dict(color="#D95F02", width=2.5, dash="dash"),
+                    marker=dict(size=7, symbol="diamond"),
+                )
+            )
+            fig_fc.add_hline(y=cl_threshold * 0.6, line_dash="dot", line_color="#CA8A04", annotation_text=f"注意線 {cl_threshold*0.6:.0f}")
+            fig_fc.add_hline(y=cl_threshold, line_dash="dash", line_color="#EA580C", annotation_text=f"超標線 {cl_threshold:.0f}")
+            fig_fc.add_hline(y=cl_threshold * 2.0, line_dash="dot", line_color="#DC2626", annotation_text=f"危險線 {cl_threshold*2:.0f}")
+            fig_fc.update_layout(
+                height=380,
+                margin=dict(l=20, r=20, t=30, b=20),
+                xaxis_title="時間",
+                yaxis_title="氯化物 Cl⁻ (mg/L)",
+                hovermode="x unified",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_fc, **_stretch_kwargs(st.plotly_chart))
+
+            fut_disp = fut_df.copy()
+            fut_disp["預測時間"] = fut_disp["timestamp"].dt.strftime("%Y-%m-%d %H:%M")
+            fut_disp["預測步長"] = fut_disp["horizon_h"].apply(lambda h: f"+{h} 小時")
+            fut_disp["狀態"] = [
+                f"{classify_saltwater_intrusion(v, cl_threshold, 0.0, tide_in)['icon']} "
+                f"{classify_saltwater_intrusion(v, cl_threshold, 0.0, tide_in)['short']}"
+                for v in fut_disp["pred_cl_mg_l"]
+            ]
+            fut_out = fut_disp[["預測步長", "預測時間", "pred_cl_mg_l", "狀態"]].rename(
+                columns={"pred_cl_mg_l": "預測氯化物 Cl⁻ (mg/L)"}
+            )
+            st.dataframe(fut_out, hide_index=True, **_stretch_kwargs(st.dataframe))
+            st.download_button(
+                "⬇️ 下載預測明細 CSV",
+                data=fut_out.to_csv(index=False).encode("utf-8-sig"),
+                file_name="bozhifu_forecast.csv",
+                mime="text/csv",
+            )
+
+        # 上中下游鹹界空間剖析（填 ≥2 筆距河口距離即自動顯示）
+        df_eval_spatial = pd.DataFrame(evaluated_rows)
+        if df_eval_spatial["距河口距離 (km)"].notna().sum() >= 2:
+            st.divider()
+            st.markdown("#### 🗺️ 上中下游鹹界位置內插")
+            front_km, front_msg = estimate_salinity_front_km(df_eval_spatial, cl_threshold)
+            st.info(f"推估結果：**{front_msg}**")
+            sp_plot = df_eval_spatial.dropna(subset=["距河口距離 (km)"]).sort_values("距河口距離 (km)")
+            fig_sp = go.Figure()
+            fig_sp.add_trace(
+                go.Scatter(
+                    x=sp_plot["距河口距離 (km)"],
+                    y=sp_plot["實測氯化物 Cl⁻ (mg/L)"],
+                    mode="lines+markers+text",
+                    text=sp_plot["時間／測點"],
+                    textposition="top center",
+                    name="測站氯化物",
+                    line=dict(color="#0284C7", width=2.5),
+                    marker=dict(size=8),
+                )
+            )
+            fig_sp.add_hline(y=cl_threshold, line_dash="dash", line_color="#EA580C", annotation_text=f"門檻 {cl_threshold:.0f} mg/L")
+            if front_km is not None:
+                fig_sp.add_vline(x=front_km, line_dash="dot", line_color="#DC2626", annotation_text=f"鹹界 {front_km:.1f} km")
+            fig_sp.update_layout(
+                height=340,
+                margin=dict(l=20, r=20, t=30, b=20),
+                xaxis_title="距河口距離 (km)",
+                yaxis_title="氯化物 Cl⁻ (mg/L)",
+            )
+            st.plotly_chart(fig_sp, **_stretch_kwargs(st.plotly_chart))
 
 # ===========================================================================
-# TAB 2: 官方實時數據與硬體雲端即時串接
+# TAB 2: 官方數據與硬體雲端串接
 # ===========================================================================
 with tab2:
-    st.subheader("澳門供澳原水鹹度與珠江口參考潮汐（官方公開來源）")
-    st.caption("說明：香港天文台實時潮汐位於珠江口東側，僅作區域天文潮相位參考，不可直接等同澳門磨刀門西側潮高基準。")
+    st.markdown("### 📡 官方公開數據與 LoRaWAN 雲端／本地 CSV 串接")
+    st.caption("成功讀取後可一鍵寫入 Tab 1 表格；若有效時序達 60 筆以上，Tab 1 將自動啟用 Random Forest 機器學習預測。")
 
-    col_m1, col_m2 = st.columns([1.2, 1.0])
-    with col_m1:
-        st.markdown("#### 1. 澳門海事及水務局｜供澳原水鹹度即時擷取")
-        macao = fetch_macao_raw_water_salinity()
-        if macao["ok"]:
-            diag_m = classify_saltwater_intrusion(macao["high"], cl_limit=cl_threshold)
-            st.success(f"✅ 已成功解析官網公告：**{macao['excerpt']}**（上限約當 {cl_to_psu(macao['high']):.3f} PSU）")
-            st.markdown(f"當前對照 {cl_threshold:.0f} mg/L 閾值狀態：**{diag_m['icon']} {diag_m['level']}**")
-            st.button(
-                "➡️ 將此公告上限帶入 Tab 1 單筆診斷",
-                on_click=_apply_single_to_tab1,
-                args=(macao["high"], f"已由 Tab 2 帶入澳門海事局公告上限：{macao['high']:.1f} mg/L"),
-            )
-        else:
-            st.info(f"ℹ️ {macao['error']}")
-        st.markdown(f"[前往澳門海事及水務局原水鹹度官網核對]({macao['url']})")
-
-    with col_m2:
-        st.markdown("#### 2. 標準液 25°C 換算速查參考")
-        ref_samples = [
-            ("純淡水參考", 0.0, "mg/L (氯化物 Cl⁻)"),
-            ("澳門原水限值 (250 mg/L)", 250.0, "mg/L (氯化物 Cl⁻)"),
-            ("常見校準液 (1413 µS/cm)", 1.413, "mS/cm (電導率 EC)"),
-            ("河口微鹹水邊界 (2.0 PSU)", 2.0, "PSU (實用鹽度 / ‰)"),
-            ("標準海水參考 (35.0 PSU)", 35.0, "PSU (實用鹽度 / ‰)"),
-        ]
-        ref_rows = []
-        for label, val, unit_s in ref_samples:
-            c = convert_any_input(val, unit_s, 25.0)
-            ref_rows.append({
-                "參考水樣 (25°C)": label,
-                "EC25 (mS/cm)": c["ec25_ms_cm"],
-                "實用鹽度 (PSU)": c["psu"],
-                "氯化物 Cl⁻ (mg/L)": c["cl_mg_l"],
-            })
-        st.dataframe(pd.DataFrame(ref_rows), hide_index=True, **_stretch_kwargs(st.dataframe))
-
-    st.divider()
-    st.markdown("#### 3. 波智浮硬體 LoRaWAN → TTN → 雲端資料庫即時串接（選填）")
-    st.caption(
-        "完整資料鏈路：浮球每 15 分鐘直發 LoRaWAN → 岸邊 TTN 閘道 → "
-        "寫入 ThingSpeak / Supabase CSV URL → 本站自動讀取最新水質並可一鍵帶入 Tab 1 診斷預測。"
-    )
-    cu1, cu2 = st.columns([4.2, 1.0])
-    with cu1:
-        cloud_url = st.text_input(
-            "貼上雲端實時 CSV 連結（例如 ThingSpeak feeds.csv 或 Supabase 公開 CSV）",
-            placeholder="https://api.thingspeak.com/channels/YOUR_ID/feeds.csv?results=60",
-        )
-    with cu2:
-        st.markdown("<div style='height:1.75rem;'></div>", unsafe_allow_html=True)
-        if st.button("🔄 重新抓取", **_stretch_kwargs(st.button)):
-            fetch_cloud_csv.clear()
-
-    if cloud_url.strip():
-        cres = fetch_cloud_csv(cloud_url)
-        if cres["ok"]:
-            cdf = cres["df"]
-            st.success(f"✅ 成功讀取雲端浮球數據，共 {len(cdf)} 筆！")
-            st.dataframe(cdf.tail(10), hide_index=True, **_stretch_kwargs(st.dataframe))
-
-            parsed_auto, parse_msg = parse_salinity_dataframe(cdf)
-            if parsed_auto is None:
-                st.caption("尚未自動識別出標準欄位名稱（例如 `field1`），請於下方手動指定對應欄位：")
-                mc1, mc2, mc3, mc4 = st.columns(4)
-                cols_list = list(cdf.columns)
-                with mc1:
-                    sel_t = st.selectbox("時間欄", cols_list, key="cloud_t_col")
-                with mc2:
-                    sel_v = st.selectbox("鹽度／電導率數值欄", cols_list, key="cloud_v_col")
-                with mc3:
-                    sel_k = st.selectbox(
-                        "數值單位",
-                        ["mg/L (氯化物 Cl⁻)", "PSU (實用鹽度 / ‰)", "mS/cm (電導率 EC)", "µS/cm (電導率 EC)"],
-                        key="cloud_v_kind",
-                    )
-                with mc4:
-                    temp_opts = ["（無，預設 25°C）"] + cols_list
-                    sel_temp = st.selectbox("水溫欄（選填）", temp_opts, key="cloud_temp_col")
-                tc_use = None if sel_temp == "（無，預設 25°C）" else sel_temp
-                parsed_auto, parse_msg = parse_salinity_dataframe(cdf, sel_t, sel_v, sel_k, tc_use)
-
-            if parsed_auto is not None:
-                st.session_state["cloud_parsed_df"] = parsed_auto
-                st.session_state["cloud_parse_msg"] = parse_msg
-                st.caption(f"🔗 {parse_msg}")
-                st.button("➡️ 帶入 Tab 1 執行鹹潮診斷與 AI 趨勢預測", on_click=_apply_cloud_to_tab1)
+    c_off1, c_off2 = st.columns(2, gap="medium")
+    with c_off1:
+        st.markdown("#### 1. 澳門海事局｜供澳原水鹹度公告")
+        if st.button("🔄 立即抓取澳門海事局最新鹹度", key="btn_fetch_macao_tab2", **_stretch_kwargs(st.button)):
+            fetch_macao_raw_water_salinity.clear()
+            m_res = fetch_macao_raw_water_salinity()
+            st.session_state["tab2_macao_result"] = m_res
+            if m_res["ok"]:
+                _record_official_snapshot(m_res["low"], m_res["high"], m_res["fetched_at"], m_res["excerpt"])
+        macao_res = st.session_state.get("tab2_macao_result")
+        if macao_res:
+            if macao_res["ok"]:
+                st.success(f"已取得：{macao_res['excerpt']}（抓取時間：{macao_res['fetched_at']}）")
+                st.button(
+                    "➡️ 帶入此公告至 Tab 1 表格",
+                    type="primary",
+                    on_click=_cb_apply_macao_from_tab2,
+                    args=(macao_res,),
+                    key="btn_apply_macao_tab2",
+                    **_stretch_kwargs(st.button),
+                )
             else:
-                st.warning(f"欄位解析提示：{parse_msg}")
-        else:
-            st.warning(cres["error"])
+                st.warning(macao_res["error"])
+
+    with c_off2:
+        st.markdown("#### 2. 香港天文台｜實時潮汐 CSV")
+        if st.button("🔄 讀取香港天文台潮汐 CSV", key="btn_fetch_hko_tab2", **_stretch_kwargs(st.button)):
+            with st.spinner("連線香港天文台..."):
+                st.session_state["tab2_hko_df"] = fetch_hko_tide()
+        hko_df = st.session_state.get("tab2_hko_df")
+        if isinstance(hko_df, pd.DataFrame) and not hko_df.empty:
+            st.success(f"已讀取 {len(hko_df)} 筆潮汐資料。")
+            st.dataframe(hko_df.head(10), hide_index=True, **_stretch_kwargs(st.dataframe))
+        elif isinstance(hko_df, pd.DataFrame):
+            st.info("尚未連線或目前無法取得香港天文台 CSV。")
 
     st.divider()
-    st.markdown("#### 4. 香港天文台實時潮汐快照（珠江口東側參考）")
-    hko_df = fetch_hko_tide()
-    if not hko_df.empty:
-        st.dataframe(hko_df, hide_index=True, **_stretch_kwargs(st.dataframe))
+    st.markdown("#### 3. 雲端硬體 CSV URL（ThingSpeak / LoRaWAN / 公開連結）或本地檔案上傳")
+    src_mode = st.radio(
+        "選擇匯入方式",
+        ["公開 CSV URL（Cloud / ThingSpeak）", "上傳本地 CSV 檔案"],
+        horizontal=True,
+        key="tab2_csv_mode",
+    )
+
+    raw_loaded_df = None
+    if src_mode.startswith("公開"):
+        cloud_url = st.text_input(
+            "公開 CSV 網址（http:// 或 https://，檔案上限 5 MB）",
+            placeholder="https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144",
+            key="tab2_cloud_url",
+        )
+        if st.button("📥 連線讀取雲端 CSV", key="btn_fetch_cloud_csv"):
+            res = fetch_cloud_csv(cloud_url)
+            if res["ok"]:
+                st.session_state["tab2_raw_df"] = res["df"]
+                st.success(f"成功讀取雲端 CSV：{len(res['df'])} 列 × {len(res['df'].columns)} 欄")
+            else:
+                st.error(res["error"])
+        raw_loaded_df = st.session_state.get("tab2_raw_df")
     else:
-        st.info("目前無外部網路連線或官方端點暫無回應（離線環境下不影響 Tab 1 與 Tab 3 完整運作）。")
+        up = st.file_uploader("選擇本地 CSV 檔案", type=["csv"], key="tab2_file_uploader")
+        if up is not None:
+            try:
+                raw_bytes = up.getvalue()
+                parsed_raw = None
+                for enc in ("utf-8-sig", "utf-8", "cp950", "big5"):
+                    try:
+                        parsed_raw = pd.read_csv(io.BytesIO(raw_bytes), encoding=enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if parsed_raw is None:
+                    st.error("無法辨識 CSV 編碼（支援 UTF-8 / CP950 / Big5）。")
+                else:
+                    st.session_state["tab2_raw_df"] = parsed_raw
+                    raw_loaded_df = parsed_raw
+            except Exception as exc:
+                st.error(f"讀取上傳檔案失敗：{exc}")
+        else:
+            raw_loaded_df = st.session_state.get("tab2_raw_df")
+
+    if isinstance(raw_loaded_df, pd.DataFrame) and not raw_loaded_df.empty:
+        cols_opt = ["（自動偵測）"] + list(raw_loaded_df.columns)
+        m_c1, m_c2, m_c3, m_c4 = st.columns(4)
+        with m_c1:
+            sel_t = st.selectbox("時間欄", cols_opt, key="map_t_col")
+        with m_c2:
+            sel_v = st.selectbox("數值欄", cols_opt, key="map_v_col")
+        with m_c3:
+            sel_k = st.selectbox("數值單位", ["（自動偵測）"] + UNIT_OPTIONS, key="map_v_kind")
+        with m_c4:
+            sel_temp = st.selectbox("水溫欄（選填）", cols_opt, key="map_temp_col")
+
+        parsed_df, parse_msg = parse_salinity_dataframe(
+            raw_loaded_df,
+            time_col=None if sel_t == "（自動偵測）" else sel_t,
+            value_col=None if sel_v == "（自動偵測）" else sel_v,
+            value_kind=None if sel_k == "（自動偵測）" else sel_k,
+            temp_col=None if sel_temp == "（自動偵測）" else sel_temp,
+        )
+        if parsed_df is None:
+            st.error(f"欄位解析失敗：{parse_msg}")
+        else:
+            st.session_state["cloud_parsed_df"] = parsed_df
+            st.success(f"{parse_msg}（有效氯化物：{int(parsed_df['cl_mg_l'].notna().sum())} / {len(parsed_df)} 筆）")
+            st.dataframe(parsed_df.tail(15), hide_index=True, **_stretch_kwargs(st.dataframe))
+            st.button(
+                "🚀 一鍵寫入 Tab 1 表格並自動升級預測",
+                type="primary",
+                on_click=_cb_apply_cloud_to_tab1,
+                key="btn_apply_cloud_tab2",
+                **_stretch_kwargs(st.button),
+            )
 
 # ===========================================================================
 # TAB 3: 波智浮雙能源與省電評估
 # ===========================================================================
 with tab3:
-    st.subheader("波智浮 雙能源（波浪＋太陽能）、LiFePO4 電池與靜水力穩性評估")
-    st.caption(
-        "硬體配置：採用耐高溫 LiFePO4 3.2V 直驅＋BQ25570 低壓升壓＋TPL5110 15 分鐘直發 LoRa（11.41 mWh/天），"
-        "並以閉孔 EVA 浮力圈＋150g 阻尼盤配重達成 GM = +5.47 cm 不倒翁穩態。"
-    )
+    st.markdown("### ⚡ 波智浮雙能源功耗與 30 天混合天氣模擬")
 
-    e1, e2, e3 = st.columns(3)
-    with e1:
-        radio_mod = st.selectbox("無線通信模組", list(RADIO_PROFILES.keys()), index=1)
-        sample_min = st.select_slider("採樣間隔（分鐘）", options=[5, 10, 15, 30, 60], value=15)
-        use_gating = st.toggle("啟用 TPL5110 / MOSFET 硬體斷電門控", value=True, help="關閉此項可觀察一般 ESP32 開發板未斷電常耗反例。")
-    with e2:
-        wave_mw = st.number_input("水波發電平均輸出 (mW)", min_value=0.0, max_value=200.0, value=3.0, step=0.5, help="V1.1 阻尼盤於 10 cm 波高模擬約 3.0 mW。")
-        wave_hrs = st.slider("每日有效波浪時長 (h)", 0, 24, 16)
-        elec_eff = st.slider("整流穩壓充電效率", 0.30, 0.90, 0.70, 0.05)
-    with e3:
-        solar_w = st.number_input("輔助太陽能板額定功率 (W，0=純波能)", min_value=0.0, max_value=10.0, value=0.5, step=0.1)
-        psh = st.slider("有效等效日照時數 (h/天)", 0.0, 6.0, 1.5, 0.25)
-        batt_mah = st.number_input("儲能電池／電容等效容量 (mAh @ 3.7V)", min_value=50, max_value=10000, value=2000, step=100)
+    p_c1, p_c2, p_c3, p_c4 = st.columns([1.8, 1.0, 1.0, 1.0])
+    with p_c1:
+        radio_mod = st.selectbox(
+            "無線傳輸模組",
+            list(RADIO_PROFILES.keys()),
+            index=1,
+            key="power_radio_mod",
+        )
+        st.caption(RADIO_PROFILES[radio_mod]["idle_note"])
+    with p_c2:
+        sample_min = st.selectbox(
+            "採樣間隔 (分鐘)",
+            [5, 10, 15, 30, 60],
+            index=2,
+            key="power_sample_min",
+        )
+    with p_c3:
+        voltage_v = st.number_input(
+            "供電電壓 (V)",
+            min_value=2.5,
+            max_value=5.5,
+            value=3.3,
+            step=0.1,
+            key="power_voltage_v",
+        )
+    with p_c4:
+        use_gating = st.checkbox(
+            "啟用 TPL5110 硬體斷電門控",
+            value=True,
+            key="power_gating",
+        )
 
-    wave_mwh = wave_mw * wave_hrs * elec_eff
-    solar_mwh = solar_w * 1000.0 * psh * 0.50
-    total_gen_mwh = wave_mwh + solar_mwh
+    pwr_df = compute_power_table(radio_mod, int(sample_min), bool(use_gating), float(voltage_v))
+    e_a = float(pwr_df.loc[0, "日總耗電 (mWh)"])
+    e_c = float(pwr_df.loc[2, "日總耗電 (mWh)"])
+    save_pct = ((e_a - e_c) / e_a * 100.0) if e_a > 0 else 0.0
 
-    pwr_df = compute_power_table(radio_mod, sample_min, use_gating)
-    b_load_mwh = float(pwr_df.iloc[1]["日總耗電 (mWh)"])
-    margin_mwh = total_gen_mwh - b_load_mwh
-    autonomy_days = (batt_mah * 3.7) / max(b_load_mwh, 0.01)
+    pk1, pk2, pk3 = st.columns(3)
+    render_kpi(pk1, "A 組全部即時上傳", f"{e_a:.2f} mWh/日", f"{pwr_df.loc[0, '每日發送次數']} 次／日")
+    render_kpi(pk2, "C 組端側精篩觸發", f"{e_c:.2f} mWh/日", f"{pwr_df.loc[2, '每日發送次數']} 次／日")
+    render_kpi(pk3, "節省電力比例", f"{save_pct:.1f}%", "C 組對比 A 組")
 
-    pk1, pk2, pk3, pk4 = st.columns(4)
-    render_kpi(pk1, "日均總發電 (保守淨額)", f"{total_gen_mwh:.1f} mWh", f"波能 {wave_mwh:.1f} + 光能 {solar_mwh:.1f}")
-    render_kpi(pk2, "B 組策略日均耗電", f"{b_load_mwh:.1f} mWh", f"約 {b_load_mwh * 3.6:.1f} J/天")
-    render_kpi(pk3, "每日能量淨餘裕", f"{margin_mwh:+.1f} mWh", "✅ 可達成能源自給" if margin_mwh >= 0 else "⚠️ 需降採樣或加輔助能源")
-    render_kpi(pk4, "無波無光純電池續航", f"{autonomy_days:.1f} 天", f"模組：{radio_mod.split(' ')[0]}")
-
-    st.markdown(f"#### {radio_mod} — 三種上傳策略動態耗電對照表（隨上方模組與門控即時重算）")
     st.dataframe(pwr_df, hide_index=True, **_stretch_kwargs(st.dataframe))
 
-    fig_p = go.Figure()
-    fig_p.add_trace(go.Bar(x=pwr_df["上傳策略"], y=pwr_df["日總耗電 (mWh)"], name="日總耗電 (mWh)", marker_color=["#94A3B8", "#2A82C9", "#45A29E"]))
-    fig_p.add_hline(y=total_gen_mwh, line_dash="dash", line_color="#16A34A", annotation_text=f"日均淨發電 ({total_gen_mwh:.1f} mWh)")
-    fig_p.update_layout(height=300, yaxis_title="能量 (mWh/天)", margin=dict(t=30, b=30))
-    st.plotly_chart(fig_p, **_stretch_kwargs(st.plotly_chart))
+    fig_pwr = go.Figure()
+    for col_name, color in [
+        ("休眠待機 (mWh)", "#64748B"),
+        ("感測採樣 (mWh)", "#0284C7"),
+        ("無線通信 (mWh)", "#D95F02"),
+    ]:
+        fig_pwr.add_trace(
+            go.Bar(
+                name=col_name,
+                x=pwr_df["上傳策略"],
+                y=pwr_df[col_name],
+                marker_color=color,
+            )
+        )
+    fig_pwr.update_layout(
+        barmode="stack",
+        height=340,
+        margin=dict(l=20, r=20, t=30, b=20),
+        yaxis_title="耗電量 (mWh / 日，未含 15% 餘裕)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    st.plotly_chart(fig_pwr, **_stretch_kwargs(st.plotly_chart))
 
     st.divider()
-    st.markdown("#### 30 天澳門河口混合天氣基準模擬（V1.0 → V1.1 → 波光互補＋LoRaWAN 迭代對比）")
-    st.caption("依專案 `run_30day_simulation.py` 參數重現（第 9–12 天連續無浪、第 13–16 天連續陰雨大浪；波光互補＋LoRaWAN 基準日耗電 12.39 mWh）。")
+    st.markdown("#### 🔋 30 天澳門河口混合天氣 SoC% 模擬基準")
+    st.caption("涵蓋常規風浪期（D1–8）、無浪平靜期（D9–12）、陰雨大浪期（D13–16）與枯水大小潮期（D17–30）。")
+
     sim_df = run_30day_benchmark_simulation()
     fig_sim = go.Figure()
-    fig_sim.add_vrect(x0=9, x1=12, fillcolor="#FEF3C7", opacity=0.55, line_width=0, annotation_text="無浪期", annotation_position="top left")
-    fig_sim.add_vrect(x0=13, x1=16, fillcolor="#E0F2FE", opacity=0.55, line_width=0, annotation_text="陰雨大浪", annotation_position="top left")
-    fig_sim.add_trace(go.Scatter(x=sim_df["day"], y=sim_df["v10_soc_pct"], name="V1.0 無門控純波能", line=dict(color="#DC2626", dash="dash", width=2.2)))
-    fig_sim.add_trace(go.Scatter(x=sim_df["day"], y=sim_df["v11_soc_pct"], name="V1.1 阻尼盤純波能＋門控", line=dict(color="#E67E22", width=2.2)))
-    fig_sim.add_trace(go.Scatter(x=sim_df["day"], y=sim_df["v20_soc_pct"], name="波光互補＋LoRaWAN", line=dict(color="#45A29E", width=3.0)))
+    fig_sim.add_trace(go.Scatter(x=sim_df["day"], y=sim_df["v10_soc_pct"], mode="lines", name="V1.0 基準方案", line=dict(color="#94A3B8", dash="dash")))
+    fig_sim.add_trace(go.Scatter(x=sim_df["day"], y=sim_df["v11_soc_pct"], mode="lines", name="V1.1 優化波能方案", line=dict(color="#0284C7", width=2)))
+    fig_sim.add_trace(go.Scatter(x=sim_df["day"], y=sim_df["v20_soc_pct"], mode="lines", name="V2.0 雙能源方案", line=dict(color="#16A34A", width=3)))
     fig_sim.update_layout(
-        height=330,
-        xaxis_title="部署天數 (天)",
-        yaxis_title="剩餘電量 SoC (%)",
-        yaxis=dict(range=[-5, 108]),
-        legend=dict(orientation="h", y=1.15),
-        margin=dict(t=40, b=35),
+        height=360,
+        margin=dict(l=20, r=20, t=30, b=20),
+        xaxis_title="模擬天數 (Day)",
+        yaxis_title="電池剩餘電量 SoC (%)",
+        yaxis_range=[0, 105],
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
     st.plotly_chart(fig_sim, **_stretch_kwargs(st.plotly_chart))
+
+    st.download_button(
+        "⬇️ 下載 30 天模擬結果 CSV",
+        data=sim_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="bozhifu_30day_sim.csv",
+        mime="text/csv",
+    )
