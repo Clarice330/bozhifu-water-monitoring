@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import inspect
 import io
+import json
 import math
 import re
+import warnings
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import numpy as np
 import pandas as pd
@@ -21,7 +25,7 @@ from sklearn.metrics import mean_absolute_error
 # 頁面基礎設定與一目了然視覺樣式
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="波智浮｜澳門河口鹹潮診斷、預測與雙能源系統",
+    page_title="波智浮｜澳門水質監測與鹹潮預測平台",
     page_icon="🌊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -66,13 +70,197 @@ UNIT_OPTIONS = [
     "µS/cm (電導率 EC)",
 ]
 
+FOCUS_OPTIONS = [
+    "統一基準（時序最新值／區間中位值）",
+    "保守口徑（全表最高風險／區間高值）",
+    "表格最後一列",
+]
+
 TABLE_COLUMNS = ["時間／測點", "實測數值", "水溫 (°C)", "距河口距離 (km, 選填)"]
+REPORT_COLUMNS = [
+    "監測項目",
+    "公告／實測數值",
+    "單位",
+    "等效鹽度 (PSU)",
+    "EC25 (mS/cm)",
+    "參考限值／標準",
+    "風險等級（與 Tab 1 同公式）",
+    "資料狀態／來源",
+]
 DEFAULT_CL_LIMIT = 250.0
 NACL_CL_RATIO = 35.453 / (22.98976928 + 35.453)  # ≈ 0.6066 (1 g/L NaCl ≈ 606.6 mg/L Cl-)
+
+MACAO_MARINE_URL = "https://www.marine.gov.mo/subpage.aspx?a_id=1706254888"
+MACAO_WATER_REPORT_URL = "https://www.macaowater.com/about-macao-water/daily-water-quality-report"
+
+OFFICIAL_HISTORY_PATH = Path("official_salinity_history.csv")
+HISTORY_COLS = ["fetched_at", "low_mg_l", "high_mg_l", "mid_mg_l", "excerpt"]
+
+OFFICIAL_WQ_HISTORY_PATH = Path("official_water_quality_history.csv")
+WQ_HISTORY_COLS = ["fetched_at", "report_date", "item_name", "value_str", "unit", "limit_str", "plant", "method_note"]
 
 _RE_FULL_DT = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$")
 _RE_MD_TIME = re.compile(r"^\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?$")
 _RE_TIME_ONLY = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
+
+# 澳門自來水每日水質報告參數別名表（依最長別名優先匹配，嚴格區分「氯化物」與「餘氯／總氯」）
+_WQ_PARAM_SPECS = [
+    {
+        "canonical": "總大腸菌群",
+        "aliases": ["總大腸菌群", "总大肠菌群", "大腸菌群", "total coliforms", "total coliform"],
+        "default_unit": "MPN/100mL",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "大腸桿菌",
+        "aliases": ["大腸桿菌", "大肠杆菌", "escherichia coli", "e. coli", "e.coli"],
+        "default_unit": "MPN/100mL",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "菌落總數",
+        "aliases": ["菌落總數", "菌落总数", "細菌總數", "细菌总数", "總菌數", "標準菌落數", "heterotrophic plate count", "total plate count", "aerobic plate count", "hpc"],
+        "default_unit": "CFU/mL",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "溶解性總固體 (TDS)",
+        "aliases": ["溶解性總固體", "溶解性总固体", "總溶解固體", "total dissolved solids", "tds"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "總有機碳 (TOC)",
+        "aliases": ["總有機碳", "总有机碳", "total organic carbon", "toc"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "耗氧量 (CODMn)",
+        "aliases": ["耗氧量", "高錳酸鹽指數", "高锰酸盐指数", "oxygen consumed", "codmn", "cod"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "氯化物 (Cl⁻)",
+        "aliases": ["供澳原水鹹度", "原水鹹度", "氯化物", "氯離子", "氯离子", "chloride", "cl⁻", "cl-", "鹹度", "咸度", "salinity"],
+        "default_unit": "mg/L",
+        "salinity_kind": "mg/L (氯化物 Cl⁻)",
+    },
+    {
+        "canonical": "餘氯（游離氯）",
+        "aliases": ["游離餘氯", "游离余氯", "自由餘氯", "游離氯", "游离氯", "餘氯", "余氯", "free residual chlorine", "residual chlorine", "free chlorine"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "總氯",
+        "aliases": ["總氯", "总氯", "total chlorine"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "酸鹼值 (pH)",
+        "aliases": ["酸鹼值", "酸碱值", "酸鹼度", "酸碱度", "ph value", "ph"],
+        "default_unit": "pH",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "渾濁度",
+        "aliases": ["渾濁度", "浑浊度", "濁度", "浊度", "turbidity"],
+        "default_unit": "NTU",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "色度",
+        "aliases": ["色度", "顏色", "colour", "color"],
+        "default_unit": "度 / Pt-Co",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "氨氮",
+        "aliases": ["氨氮", "ammonia nitrogen", "ammonia", "nh3-n"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "總硬度",
+        "aliases": ["總硬度", "总硬度", "total hardness", "hardness"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "電導率",
+        "aliases": ["電導率", "电导率", "conductivity", "ec25"],
+        "default_unit": "µS/cm",
+        "salinity_kind": "µS/cm (電導率 EC)",
+    },
+    {
+        "canonical": "亞硝酸鹽",
+        "aliases": ["亞硝酸鹽", "亚硝酸盐", "nitrite", "no2"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "硝酸鹽",
+        "aliases": ["硝酸鹽", "硝酸盐", "nitrate", "no3"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "氟化物",
+        "aliases": ["氟化物", "fluoride"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "硫酸鹽",
+        "aliases": ["硫酸鹽", "硫酸盐", "sulphate", "sulfate"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "鐵",
+        "aliases": ["鐵", "铁", "iron"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "錳",
+        "aliases": ["錳", "锰", "manganese"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "鋁",
+        "aliases": ["鋁", "铝", "aluminium", "aluminum"],
+        "default_unit": "mg/L",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "臭和味",
+        "aliases": ["臭和味", "氣味", "气味", "odour", "odor", "taste"],
+        "default_unit": "—",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "肉眼可見物",
+        "aliases": ["肉眼可見物", "肉眼可见物", "visible matter", "visible"],
+        "default_unit": "—",
+        "salinity_kind": None,
+    },
+    {
+        "canonical": "水溫",
+        "aliases": ["水溫", "水温", "temperature"],
+        "default_unit": "°C",
+        "salinity_kind": None,
+    },
+]
+
+_MACAO_PLANT_KEYWORDS = (
+    "青洲", "大水塘", "石排灣", "石排湾", "路環", "路环", "新口岸", "筷子基", "氹仔",
+    "ilha verde", "main storage", "seac pai van", "coloane", "taipa", "水廠", "水厂", "plant", "wtps",
+)
 
 
 def _stretch_kwargs(fn) -> dict:
@@ -227,6 +415,27 @@ def make_offline_official_demo_df() -> pd.DataFrame:
     )
 
 
+def make_offline_wq_demo_records(cl_threshold: float = DEFAULT_CL_LIMIT) -> list[dict]:
+    """無法直連澳門自來水官網時的標準離線參考範例（明確標示非即時官網數據）。"""
+    return [
+        {"item_name": "酸鹼值 (pH)", "value_str": "7.4", "unit": "pH", "limit_str": "6.5–8.5（參考；以官網為準）", "plant": ""},
+        {"item_name": "渾濁度", "value_str": "0.25", "unit": "NTU", "limit_str": "≤ 1.0（參考；以官網為準）", "plant": ""},
+        {"item_name": "餘氯（游離氯）", "value_str": "0.60", "unit": "mg/L", "limit_str": "0.2–4.0（參考；以官網為準）", "plant": ""},
+        {"item_name": "色度", "value_str": "5", "unit": "度 / Pt-Co", "limit_str": "≤ 15（參考；以官網為準）", "plant": ""},
+        {
+            "item_name": "氯化物 (Cl⁻)",
+            "value_str": "120.0",
+            "unit": "mg/L (Cl⁻)",
+            "limit_str": f"≤ {cl_threshold:.0f} mg/L（注意線 {cl_threshold*0.6:.0f}）",
+            "plant": "",
+        },
+        {"item_name": "總硬度", "value_str": "95.0", "unit": "mg/L", "limit_str": "≤ 450（參考；以官網為準）", "plant": ""},
+        {"item_name": "溶解性總固體 (TDS)", "value_str": "210.0", "unit": "mg/L", "limit_str": "≤ 1000（參考；以官網為準）", "plant": ""},
+        {"item_name": "菌落總數", "value_str": "< 10", "unit": "CFU/mL", "limit_str": "≤ 100（參考；以官網為準）", "plant": ""},
+        {"item_name": "總大腸菌群", "value_str": "未檢出", "unit": "MPN/100mL", "limit_str": "不得檢出（參考；以官網為準）", "plant": ""},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 智慧時間戳解析（用於把表格轉換成可供預測的標準時序 DataFrame）
 # ---------------------------------------------------------------------------
@@ -266,7 +475,6 @@ def build_timeseries_from_table_rows(
     unique_parsed = {ts for ts in parsed_list if ts is not None}
 
     if non_null_count == len(series_rows) and len(unique_parsed) >= min(2, len(series_rows)):
-        # 處理純時刻跨午夜（例如 23:00 -> 00:00）
         if all(_RE_TIME_ONLY.match(r["raw_label"].strip()) for r in series_rows):
             adj = []
             day_offset = 0
@@ -392,7 +600,7 @@ def parse_salinity_dataframe(
 
 
 # ---------------------------------------------------------------------------
-# 全站唯一鹹潮風險判定引擎（嚴格分帶、零重疊、健康指數 = 100 - 風險指數）
+# 全站唯一鹹潮風險判定引擎（嚴格分帶、零重疊、橙色僅用於超標警戒）
 # ---------------------------------------------------------------------------
 def classify_saltwater_intrusion(
     cl_mg_l: float,
@@ -402,21 +610,21 @@ def classify_saltwater_intrusion(
     is_spike: bool = False,
 ) -> dict:
     """
-    全站唯一判定函式（保證等級、風險指數、健康指數與餘裕說明 100% 同步）：
-      - 正常（安全）    ：風險指數 0–39 ｜ 健康指數 61–100
-      - 注意（逼近）    ：風險指數 40–64｜ 健康指數 36–60
-      - 警戒（超標）    ：風險指數 65–84｜ 健康指數 16–35
-      - 危險（嚴重超標）：風險指數 85–100｜ 健康指數 0–15
-      - 待複核（突變）  ：風險指數與健康指數暫緩評分（None）
+    全站唯一判定函式（Tab 1 頂部卡、明細表、預測表、Tab 2 原水與每日水質報告總表完全共用）：
+      - 正常（綠燈）    ：cl < 0.6 × limit 且無 1h 破線趨勢 -> 風險指數 0–39
+      - 注意（黃燈）    ：0.6 × limit <= cl < limit 或 1h 趨勢破線 -> 風險指數 40–64
+      - 警戒（橙燈）    ：1.0 × limit <= cl < 2.0 × limit -> 風險指數 65–84
+      - 危險（紅燈）    ：cl >= 2.0 × limit -> 風險指數 85–100
+      - 待複核（紫燈）  ：單步突變跳變異常，暫緩評分（避免與橙色超標警報混色）
     """
     if is_spike:
         return {
             "level_code": -1,
             "short": "待複核",
             "level": "待複核（數值突變）",
-            "color": "#D97706",
-            "bg": "#FFFBEB",
-            "icon": "🟠",
+            "color": "#7C3AED",
+            "bg": "#F5F3FF",
+            "icon": "🟣",
             "score": None,
             "health_score": None,
             "margin_value": "暫緩判定",
@@ -432,7 +640,6 @@ def classify_saltwater_intrusion(
     severe_line = limit * 2.0
     ratio = cl / limit
 
-    # 趨勢與潮汐僅作為「同等級內微調」（0..5 分），確保絕不跨帶出現矛盾分數
     trend_adj = 0.0
     if trend_cl_per_h > 0:
         trend_adj += min(3.0, (trend_cl_per_h / max(limit * 0.25, 10.0)) * 3.0)
@@ -441,7 +648,6 @@ def classify_saltwater_intrusion(
     elif "高潮" in tide_phase:
         trend_adj += 1.0
 
-    # 嚴重超標：>= 2.0 × limit -> 85..100
     if cl >= severe_line:
         prog = min(1.0, (cl - severe_line) / max(severe_line, 1.0))
         score = int(np.clip(round(85.0 + prog * 13.0 + min(2.0, trend_adj * 0.4)), 85, 100))
@@ -461,7 +667,6 @@ def classify_saltwater_intrusion(
             "water_intake": "不適宜直接取淡（嚴重超標）",
         }
 
-    # 超標警示：1.0 × limit <= cl < 2.0 × limit -> 65..84
     if cl >= limit:
         prog = (cl - limit) / max(severe_line - limit, 1e-6)
         score = int(np.clip(round(65.0 + prog * 16.0 + min(3.0, trend_adj * 0.6)), 65, 84))
@@ -481,7 +686,6 @@ def classify_saltwater_intrusion(
             "water_intake": "超過飲用水原水標準，需複核調度",
         }
 
-    # 注意／逼近：0.6 × limit <= cl < limit 或 1 小時趨勢恐破限值 -> 40..64
     trend_cross = (trend_cl_per_h > 0) and ((cl + trend_cl_per_h) >= limit)
     if cl >= warn_line or trend_cross:
         if cl >= warn_line:
@@ -512,7 +716,6 @@ def classify_saltwater_intrusion(
             "water_intake": "尚未超標，但需提防漲潮升濃",
         }
 
-    # 正常（安全）：cl < 0.6 × limit 且無 1h 破線趨勢 -> 0..39
     prog = cl / max(warn_line, 1e-6)
     score = int(np.clip(round(prog * 34.0 + min(5.0, trend_adj)), 0, 39))
     return {
@@ -542,12 +745,31 @@ def render_top_status_block(
     source_label: str,
     cl_threshold: float,
     temp_note: str = "",
+    basis_note: str = "",
+    range_breakdown_html: str = "",
     extra_warning: str | None = None,
 ) -> None:
     """在 Tab 1 最上方渲染統一的「鹹潮綜合風險指數」橫幅與 4 張 KPI 卡。"""
     with container:
         score_str = f"{diag['score']} / 100" if diag["score"] is not None else "待複核"
         health_str = f"{diag['health_score']} / 100" if diag["health_score"] is not None else "待複核"
+        ruler_html = (
+            f"統一分級尺規：🟢 正常 &lt;{cl_threshold*0.6:.0f} ｜ "
+            f"🟡 注意 {cl_threshold*0.6:.0f}–{cl_threshold-0.1:.1f} ｜ "
+            f"🟠 警戒 {cl_threshold:.0f}–{cl_threshold*2-0.1:.1f} ｜ "
+            f"🔴 危險 ≥{cl_threshold*2:.0f} mg/L"
+        )
+        basis_html = (
+            f"<div style='margin-top:4px;font-size:0.82rem;color:#334155;'><strong>評分口徑：</strong>{basis_note} ｜ {ruler_html}</div>"
+            if basis_note
+            else f"<div style='margin-top:4px;font-size:0.82rem;color:#334155;'>{ruler_html}</div>"
+        )
+        range_html = (
+            f"<div style='margin-top:5px;font-size:0.85rem;color:#1E293B;background:rgba(255,255,255,0.65);border-radius:6px;padding:5px 8px;'>{range_breakdown_html}</div>"
+            if range_breakdown_html
+            else ""
+        )
+
         st.markdown(
             f"""
             <div class="status-card" style="background:{diag['bg']};border-left-color:{diag['color']};">
@@ -563,6 +785,8 @@ def render_top_status_block(
               <div style="margin-top:5px;font-size:0.89rem;color:#334155;">
                 <strong>取水評估：</strong>{diag['water_intake']} ｜ <strong>建議措施：</strong>{diag['action']}
               </div>
+              {range_html}
+              {basis_html}
             </div>
             """,
             unsafe_allow_html=True,
@@ -695,12 +919,8 @@ def forecast_salinity_series(df: pd.DataFrame, horizon_hours: int = 3) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 官方當日區間：半日潮汐情境推估 ＋ 歷史公告自動累積
+# 官方當日區間：半日潮汐情境推估 ＋ 歷史公告自動累積（原水 ＋ 每日水質報告）
 # ---------------------------------------------------------------------------
-OFFICIAL_HISTORY_PATH = Path("official_salinity_history.csv")
-HISTORY_COLS = ["fetched_at", "low_mg_l", "high_mg_l", "mid_mg_l", "excerpt"]
-
-
 def forecast_from_official_range(
     low_cl: float,
     high_cl: float,
@@ -709,10 +929,6 @@ def forecast_from_official_range(
     scenario_mode: str = "tide_band",
     tide_period_h: float = 12.42,
 ) -> dict:
-    """
-    將官方當日低值–高值區間 [low_cl, high_cl] 轉為未來 1–horizon_hours 小時的情境推估。
-    嚴格收斂於官方公告邊界內，明確區別於連續實測時序回歸。
-    """
     lo = max(0.0, float(min(low_cl, high_cl)))
     hi = max(lo, float(max(low_cl, high_cl)))
     mid = 0.5 * (lo + hi)
@@ -808,7 +1024,6 @@ def _record_official_snapshot(low_cl: float, high_cl: float, fetched_at: str, ex
     hist = _load_official_history()
     day_key = str(fetched_at)[:10]
 
-    # 同一天且數值相同只更新時間戳，避免連按按鈕製造假趨勢
     if not hist.empty:
         last_idx = hist.index[-1]
         same_day = str(hist.loc[last_idx, "fetched_at"])[:10] == day_key
@@ -830,6 +1045,56 @@ def _record_official_snapshot(low_cl: float, high_cl: float, fetched_at: str, ex
     st.session_state["official_history_df"] = hist
     try:
         hist.to_csv(OFFICIAL_HISTORY_PATH, index=False, encoding="utf-8-sig")
+    except Exception:
+        pass
+
+
+def _load_wq_history() -> pd.DataFrame:
+    if isinstance(st.session_state.get("official_wq_history_df"), pd.DataFrame):
+        return st.session_state["official_wq_history_df"].copy()
+    if OFFICIAL_WQ_HISTORY_PATH.exists():
+        try:
+            df = pd.read_csv(OFFICIAL_WQ_HISTORY_PATH, dtype=str).fillna("")
+            if set(WQ_HISTORY_COLS).issubset(df.columns):
+                df = df[WQ_HISTORY_COLS].copy()
+                st.session_state["official_wq_history_df"] = df
+                return df.copy()
+        except Exception:
+            pass
+    empty = pd.DataFrame(columns=WQ_HISTORY_COLS)
+    st.session_state["official_wq_history_df"] = empty
+    return empty.copy()
+
+
+def _record_wq_snapshot(records: list[dict], report_date: str, fetched_at: str, method_note: str) -> None:
+    """自動將成功擷取的澳門自來水每日水質報告參數歸檔至本機 CSV，離線時自動顯示最新紀錄。"""
+    if not records:
+        return
+    day_key = (report_date or str(fetched_at)[:10]).strip()
+    new_rows = [
+        {
+            "fetched_at": str(fetched_at),
+            "report_date": day_key,
+            "item_name": str(r.get("item_name", "")).strip(),
+            "value_str": str(r.get("value_str", "")).strip(),
+            "unit": str(r.get("unit", "")).strip(),
+            "limit_str": str(r.get("limit_str", "")).strip(),
+            "plant": str(r.get("plant", "")).strip(),
+            "method_note": str(method_note),
+        }
+        for r in records
+        if str(r.get("item_name", "")).strip()
+    ]
+    if not new_rows:
+        return
+    hist = _load_wq_history()
+    if not hist.empty:
+        # 同一報告日期與相同水廠／項目覆蓋更新，保留跨日歷史
+        hist = hist[hist["report_date"].astype(str) != day_key]
+    hist = pd.concat([hist, pd.DataFrame(new_rows, columns=WQ_HISTORY_COLS)], ignore_index=True)
+    st.session_state["official_wq_history_df"] = hist
+    try:
+        hist.to_csv(OFFICIAL_WQ_HISTORY_PATH, index=False, encoding="utf-8-sig")
     except Exception:
         pass
 
@@ -859,12 +1124,667 @@ def _cb_load_official_history_to_table(metric_col: str = "high_mg_l") -> None:
 
 
 # ---------------------------------------------------------------------------
-# 官方公開數據與硬體雲端 CSV 安全抓取
+# 官方公開數據自動解析引擎：HTML 表格 ＋ 內嵌 JSON ＋ API/CSV/PDF ＋ 文字正則 ＋ Playwright
 # ---------------------------------------------------------------------------
+class _HTMLTableParser(HTMLParser):
+    """零外部依賴的 HTML <table> 解析器，支援 HTML 實體解碼並自動略過 <script>/<style>。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_table = 0
+        self._in_row = False
+        self._in_cell = False
+        self._ignore_depth = 0
+        self._cell_buf: list[str] = []
+        self._cur_row: list[str] = []
+        self._cur_table: list[list[str]] = []
+        self.tables: list[list[list[str]]] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        if t in ("script", "style"):
+            self._ignore_depth += 1
+            return
+        if self._ignore_depth > 0:
+            return
+        if t == "table":
+            self._in_table += 1
+            if self._in_table == 1:
+                self._cur_table = []
+        elif self._in_table == 1 and t == "tr":
+            self._in_row = True
+            self._cur_row = []
+        elif self._in_table == 1 and self._in_row and t in ("td", "th"):
+            self._in_cell = True
+            self._cell_buf = []
+        elif self._in_cell and t == "br":
+            self._cell_buf.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style") and self._ignore_depth > 0:
+            self._ignore_depth -= 1
+            return
+        if self._ignore_depth > 0:
+            return
+        if self._in_table == 1 and self._in_cell and t in ("td", "th"):
+            txt = html.unescape("".join(self._cell_buf)).replace("\xa0", " ")
+            txt = re.sub(r"\s+", " ", txt).strip()
+            self._cur_row.append(txt)
+            self._in_cell = False
+        elif self._in_table == 1 and self._in_row and t == "tr":
+            if any(c for c in self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._in_row = False
+        elif t == "table" and self._in_table > 0:
+            if self._in_table == 1 and self._cur_table:
+                self.tables.append(self._cur_table)
+            self._in_table -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._ignore_depth == 0 and self._in_cell:
+            self._cell_buf.append(data)
+
+
+def extract_html_tables_to_dfs(html_text: str) -> list[pd.DataFrame]:
+    """將 HTML 文字中的所有 <table> 轉為乾淨 DataFrame 清單（自動對齊欄數與去重表頭）。"""
+    parser = _HTMLTableParser()
+    try:
+        parser.feed(html_text or "")
+    except Exception:
+        return []
+
+    dfs: list[pd.DataFrame] = []
+    for raw_tbl in parser.tables:
+        if len(raw_tbl) < 2:
+            continue
+        max_cols = max(len(r) for r in raw_tbl)
+        if max_cols < 2:
+            continue
+        padded = [r + [""] * (max_cols - len(r)) for r in raw_tbl]
+        header_raw = padded[0]
+        seen: dict[str, int] = {}
+        cols = []
+        for idx, h in enumerate(header_raw):
+            name = h.strip() or f"欄位{idx + 1}"
+            if name in seen:
+                seen[name] += 1
+                name = f"{name}_{seen[name]}"
+            else:
+                seen[name] = 0
+            cols.append(name)
+        df = pd.DataFrame(padded[1:], columns=cols)
+        if not df.empty:
+            dfs.append(df)
+    return dfs
+
+
+def _html_to_plain_text(raw_html: str) -> str:
+    txt = re.sub(r"<script[^>]*>.*?</script>", " ", raw_html or "", flags=re.S | re.I)
+    txt = re.sub(r"<style[^>]*>.*?</style>", " ", txt, flags=re.S | re.I)
+    txt = re.sub(r"<(?:br|p|div|li|tr|h[1-6]|dd|dt)[^>]*>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt).replace("\xa0", " ")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in txt.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _match_wq_param(label: str) -> dict | None:
+    """將原始參數欄位文字對應到標準水質參數定義（最長別名優先，嚴防餘氯誤判為氯化物）。"""
+    s = re.sub(r"\s+", " ", str(label or "")).strip()
+    if not s or len(s) > 48:
+        return None
+    low = s.lower()
+    # 建立 (alias, spec) 依長度由長到短比對
+    best = None
+    best_len = 0
+    for spec in _WQ_PARAM_SPECS:
+        for al in spec["aliases"]:
+            al_low = al.lower()
+            if al_low in ("ph", "ec", "tds", "toc", "cod", "hpc"):
+                if re.search(rf"(?<![a-z0-9]){re.escape(al_low)}(?![a-z0-9])", low):
+                    if len(al_low) > best_len:
+                        best, best_len = spec, len(al_low)
+            elif al_low in low:
+                # 防止單字 "iron" / "color" 等或中文 "氯" 混淆
+                if al_low == "chlorine" and "chloride" in low:
+                    continue
+                if len(al_low) > best_len:
+                    best, best_len = spec, len(al_low)
+    return best
+
+
+def _extract_unit_hint(text: str) -> str:
+    t = str(text or "")
+    patterns = [
+        (r"µs/cm|μs/cm|us/cm", "µS/cm"),
+        (r"ms/cm", "mS/cm"),
+        (r"mg/l|毫克/升|毫克每升|ppm", "mg/L"),
+        (r"mpn/100\s*ml", "MPN/100mL"),
+        (r"cfu/100\s*ml", "CFU/100mL"),
+        (r"cfu/ml|個/ml|个/ml", "CFU/mL"),
+        (r"\bntu\b", "NTU"),
+        (r"\bpsu\b|‰", "PSU"),
+        (r"pt-?co|度", "度 / Pt-Co"),
+        (r"°c|℃", "°C"),
+    ]
+    low = t.lower()
+    for pat, norm in patterns:
+        if re.search(pat, low):
+            return norm
+    return ""
+
+
+def _parse_wq_numeric_value(val_str: str) -> tuple[float | None, str, bool]:
+    """
+    解析水質報告數值字串，回傳 (float_val_or_None, comparator, is_absent)。
+    支援：'7.4', '< 0.1', '≤10', '0.25 NTU', '1,000', '未檢出', 'ND'。
+    """
+    s = str(val_str or "").strip().replace(",", "")
+    if not s or s in ("—", "-", "--", "N/A", "n/a", "待更新"):
+        return None, "", False
+    if any(k in s.upper() for k in ("未檢出", "未检出", "ND", "N.D.", "ABSENT", "NIL", "無", "无", "不檢出", "不得檢出")):
+        return 0.0, "", True
+    m = re.search(r"([<>≤≥]=?|<|>)?\s*(\d+(?:\.\d+)?)", s)
+    if m:
+        return float(m.group(2)), (m.group(1) or ""), False
+    return None, "", False
+
+
+def _detect_salinity_unit_kind(item_name: str, unit_str: str) -> str | None:
+    """
+    僅針對真正的「氯化物／原水鹹度／鹽度／電導率」回傳 convert_any_input 單位鍵；
+    嚴格排除「餘氯／總氯／游離氯」。
+    """
+    name_low = str(item_name or "").lower()
+    if any(bad in name_low for bad in ("餘氯", "余氯", "游離氯", "游离氯", "自由氯", "總氯", "总氯", "residual", "free chlor", "total chlor")):
+        return None
+    is_cl = any(k in name_low for k in ("氯化物", "氯離子", "氯离子", "chloride", "cl⁻", "cl-", "鹹度", "咸度", "salinity"))
+    is_ec = any(k in name_low for k in ("電導率", "电导率", "conductivity", "ec25"))
+    if not (is_cl or is_ec):
+        return None
+    u_low = str(unit_str or "").lower()
+    if "µs" in u_low or "μs" in u_low or "us/cm" in u_low:
+        return "µS/cm (電導率 EC)"
+    if "ms/cm" in u_low:
+        return "mS/cm (電導率 EC)"
+    if "psu" in u_low or "‰" in u_low:
+        return "PSU (實用鹽度 / ‰)"
+    if is_ec:
+        return "µS/cm (電導率 EC)"
+    return "mg/L (氯化物 Cl⁻)"
+
+
+def _evaluate_wq_row(
+    item_name: str,
+    val_str: str,
+    unit_str: str,
+    limit_str: str,
+    cl_threshold: float,
+    tide_phase: str,
+    is_demo: bool = False,
+) -> dict:
+    """統一評估單一水質報告列：鹹度類共用 Tab 1 風險引擎，其他參數依限值進行合規判斷。"""
+    num_val, cmp_op, is_absent = _parse_wq_numeric_value(val_str)
+    sal_kind = _detect_salinity_unit_kind(item_name, unit_str)
+
+    if sal_kind is not None and num_val is not None:
+        conv = convert_any_input(num_val, sal_kind, 20.0)
+        d = classify_saltwater_intrusion(conv["cl_mg_l"], cl_threshold, 0.0, tide_phase)
+        score_txt = f"{d['score']}/100" if d["score"] is not None else "待複核"
+        return {
+            "psu_str": f"{conv['psu']:.3f}",
+            "ec25_str": f"{conv['ec25_ms_cm']:.3f}",
+            "status_str": f"{d['icon']} {d['short']}（{score_txt}）",
+            "cl_mg_l": conv["cl_mg_l"],
+            "limit_display": f"≤ {cl_threshold:.0f} mg/L（注意線 {cl_threshold*0.6:.0f}）",
+        }
+
+    # 非鹹度水質項目：自動比對參考限值／標準
+    limit_clean = str(limit_str or "").replace("—", "-").replace("–", "-").replace("~", "-").strip()
+    status = "—（非鹹度項目）"
+
+    if is_absent:
+        if any(k in limit_clean for k in ("不得檢出", "不得检出", "未檢出", "absent", "0", "ND")):
+            status = "🟢 符合參考（示範）" if is_demo else "🟢 符合標準"
+        else:
+            status = "🟢 未檢出（示範）" if is_demo else "🟢 未檢出"
+    elif num_val is not None and limit_clean:
+        # 區間標準 lo - hi (例如 6.5 - 8.5)
+        m_rng = re.search(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)", limit_clean)
+        m_le = re.search(r"[≤<]\s*(\d+(?:\.\d+)?)", limit_clean)
+        m_ge = re.search(r"[≥>]\s*(\d+(?:\.\d+)?)", limit_clean)
+        if m_rng:
+            lo_b, hi_b = float(m_rng.group(1)), float(m_rng.group(2))
+            if lo_b <= num_val <= hi_b:
+                status = "🟢 符合參考（示範）" if is_demo else "🟢 符合標準"
+            elif num_val < lo_b:
+                status = "🟠 低於標準下限"
+            else:
+                status = "🟠 超出標準上限"
+        elif m_le:
+            hi_b = float(m_le.group(1))
+            if num_val <= hi_b or (cmp_op in ("<", "≤") and num_val <= hi_b):
+                status = "🟢 符合參考（示範）" if is_demo else "🟢 符合標準"
+            else:
+                status = "🟠 超出標準上限"
+        elif m_ge:
+            lo_b = float(m_ge.group(1))
+            if num_val >= lo_b:
+                status = "🟢 符合參考（示範）" if is_demo else "🟢 符合標準"
+            else:
+                status = "🟠 低於標準下限"
+    elif is_demo:
+        status = "⚪ 示範（非即時）"
+
+    return {
+        "psu_str": "—",
+        "ec25_str": "—",
+        "status_str": status,
+        "cl_mg_l": None,
+        "limit_display": limit_str or "依官方公告標準",
+    }
+
+
+def _extract_report_date(text: str) -> str:
+    """從網頁文字擷取報告日期（優先匹配 YYYY-MM-DD / YYYY年M月D日 / DD/MM/YYYY）。"""
+    t = str(text or "")
+    for pat, fmt in [
+        (r"(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?", "ymd"),
+        (r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", "dmy"),
+    ]:
+        m = re.search(pat, t)
+        if m:
+            try:
+                if fmt == "ymd":
+                    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                else:
+                    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if 1 <= mo <= 12 and 1 <= d <= 31:
+                    return f"{y:04d}-{mo:02d}-{d:02d}"
+            except ValueError:
+                pass
+    return ""
+
+
+def _score_wq_table(df: pd.DataFrame) -> int:
+    """評估一張 HTML 表格有多像「每日水質報告參數表」。"""
+    if df is None or df.empty:
+        return 0
+    score = 0
+    # 檢查列內容與欄名
+    all_cells = [str(c) for c in df.columns]
+    for col in df.columns:
+        all_cells.extend(df[col].astype(str).tolist())
+    matched_params = set()
+    for cell in all_cells:
+        sp = _match_wq_param(cell)
+        if sp:
+            matched_params.add(sp["canonical"])
+    score += len(matched_params) * 10
+    hdr_joined = " ".join(str(c).lower() for c in df.columns)
+    for kw in ("單位", "unit", "標準", "限值", "standard", "limit", "項目", "參數", "parameter", "水廠", "plant", "ph", "ntu", "mg/l"):
+        if kw in hdr_joined:
+            score += 3
+    return score
+
+
+def _normalize_table_to_wq_records(df: pd.DataFrame) -> list[dict]:
+    """
+    自動將官方 HTML 表格（支援標準縱表、多水廠矩陣表、橫置參數表、雙欄鍵值表）
+    轉換為統一的標準紀錄清單：[{"item_name", "value_str", "unit", "limit_str", "plant"}]。
+    """
+    if df is None or df.empty:
+        return []
+    cols = [str(c).strip() for c in df.columns]
+    records: list[dict] = []
+
+    # 情況 1：橫置表（欄名為水質參數，例如 | 水廠／日期 | pH | 渾濁度 | 餘氯 | 氯化物 |）
+    hdr_matches = {i: _match_wq_param(c) for i, c in enumerate(cols)}
+    hdr_matched_count = sum(1 for v in hdr_matches.values() if v is not None)
+    if hdr_matched_count >= 2:
+        label_col_idx = next((i for i in range(len(cols)) if hdr_matches.get(i) is None), None)
+        for _, row in df.iterrows():
+            plant_or_dt = str(row.iloc[label_col_idx]).strip() if label_col_idx is not None else ""
+            # 若是「標準/限值」橫列則略過或存到 limit
+            is_limit_row = any(k in plant_or_dt.lower() for k in ("標準", "限值", "standard", "limit", "guideline"))
+            if is_limit_row:
+                continue
+            for i, spec in hdr_matches.items():
+                if spec is None:
+                    continue
+                val_s = str(row.iloc[i]).strip()
+                if not val_s:
+                    continue
+                unit_s = _extract_unit_hint(cols[i]) or _extract_unit_hint(val_s) or spec["default_unit"]
+                records.append({
+                    "item_name": spec["canonical"],
+                    "value_str": re.sub(r"\s*(?:mg/l|ntu|psu|µs/cm|μs/cm|us/cm|ms/cm|cfu/ml|mpn/100ml)\s*$", "", val_s, flags=re.I).strip() or val_s,
+                    "unit": unit_s,
+                    "limit_str": "",
+                    "plant": plant_or_dt if plant_or_dt and len(plant_or_dt) <= 24 else "",
+                })
+        if records:
+            return records
+
+    # 情況 2：標準縱表（一列一個參數，可能有「單位」「標準/限值」以及單值或多水廠欄位）
+    item_col = _find_matching_col(cols, ["項目", "監測項目", "水質項目", "參數", "水質參數", "檢驗項目", "parameter", "item", "name", "indicator"])
+    if item_col is None:
+        # 自動偵測哪一欄包含最多水質參數名稱
+        best_c, best_cnt = None, 0
+        for c in cols:
+            cnt = sum(1 for v in df[c].astype(str) if _match_wq_param(v) is not None)
+            if cnt > best_cnt:
+                best_c, best_cnt = c, cnt
+        if best_cnt >= 2:
+            item_col = best_c
+
+    if item_col is not None:
+        unit_col = _find_matching_col(cols, ["單位", "单位", "unit", "units"])
+        limit_col = _find_matching_col(cols, ["標準", "限值", "標準限值", "參考限值", "指引值", "最高限值", "standard", "limit", "guideline", "macao standard", "參考標準"])
+        # 其他非 item / unit / limit 欄位視為數值欄或水廠欄
+        val_cols = [c for c in cols if c not in {item_col, unit_col, limit_col}]
+        if not val_cols:
+            return []
+
+        for _, row in df.iterrows():
+            raw_item = str(row[item_col]).strip()
+            spec = _match_wq_param(raw_item)
+            if not spec:
+                continue
+            unit_raw = str(row[unit_col]).strip() if unit_col else ""
+            limit_raw = str(row[limit_col]).strip() if limit_col else ""
+            unit_final = unit_raw or _extract_unit_hint(raw_item) or spec["default_unit"]
+
+            # 多水廠欄位 vs 單一數值欄
+            multi_plant = len(val_cols) > 1 or any(
+                any(pk in c.lower() for pk in _MACAO_PLANT_KEYWORDS) for c in val_cols
+            )
+            for vc in val_cols:
+                val_s = str(row[vc]).strip()
+                if not val_s:
+                    continue
+                nv, _, is_abs = _parse_wq_numeric_value(val_s)
+                if nv is None and not is_abs:
+                    continue
+                u_eff = _extract_unit_hint(val_s) or _extract_unit_hint(vc) or unit_final
+                val_clean = re.sub(r"\s*(?:mg/l|ntu|psu|µs/cm|μs/cm|us/cm|ms/cm|cfu/ml|mpn/100ml)\s*$", "", val_s, flags=re.I).strip() or val_s
+                plant_name = vc if multi_plant and vc not in ("數值", "實測值", "結果", "平均", "value", "result", "欄位2") else ""
+                records.append({
+                    "item_name": spec["canonical"],
+                    "value_str": val_clean,
+                    "unit": u_eff,
+                    "limit_str": limit_raw,
+                    "plant": plant_name,
+                })
+    return records
+
+
+def _dedupe_wq_records(records: list[dict]) -> list[dict]:
+    seen = set()
+    out = []
+    for r in records:
+        key = (str(r.get("item_name", "")).strip(), str(r.get("plant", "")).strip())
+        if not key[0] or key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def _walk_json_for_wq_records(obj, out: list[dict], depth: int = 0) -> None:
+    """遞迴掃描 JSON（內嵌腳本或 API 回傳），自動擷取水質參數紀錄。"""
+    if depth > 10 or len(out) >= 120:
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            _walk_json_for_wq_records(item, out, depth + 1)
+    elif isinstance(obj, dict):
+        # 狀況 A：物件本身是單筆參數 {"name": "pH", "value": "7.4", "unit": "", "limit": "6.5-8.5"}
+        name_keys = ("name", "item", "parameter", "param", "label", "title", "itemName", "paramName", "項目", "參數")
+        val_keys = ("value", "result", "avg", "average", "val", "reading", "measured", "content", "數值", "結果")
+        unit_keys = ("unit", "units", "單位")
+        limit_keys = ("standard", "limit", "guideline", "spec", "std", "標準", "限值")
+        plant_keys = ("plant", "station", "location", "site", "水廠", "廠區")
+
+        raw_name = next((str(obj[k]).strip() for k in name_keys if k in obj and isinstance(obj[k], (str, int, float))), "")
+        raw_val = next((str(obj[k]).strip() for k in val_keys if k in obj and obj[k] is not None and not isinstance(obj[k], (dict, list))), "")
+        spec = _match_wq_param(raw_name) if raw_name else None
+        if spec and raw_val:
+            nv, _, is_abs = _parse_wq_numeric_value(raw_val)
+            if nv is not None or is_abs:
+                unit_s = next((str(obj[k]).strip() for k in unit_keys if k in obj and isinstance(obj[k], str)), "")
+                limit_s = next((str(obj[k]).strip() for k in limit_keys if k in obj and isinstance(obj[k], (str, int, float))), "")
+                plant_s = next((str(obj[k]).strip() for k in plant_keys if k in obj and isinstance(obj[k], str)), "")
+                out.append({
+                    "item_name": spec["canonical"],
+                    "value_str": raw_val,
+                    "unit": unit_s or _extract_unit_hint(raw_val) or spec["default_unit"],
+                    "limit_str": limit_s,
+                    "plant": plant_s,
+                })
+                return
+
+        # 狀況 B：鍵本身就是參數名（{"pH": 7.4, "turbidity": 0.25, "chloride": 115}）
+        for k, v in obj.items():
+            if not isinstance(v, (dict, list)) and v is not None:
+                sp = _match_wq_param(str(k))
+                if sp:
+                    vs = str(v).strip()
+                    nv, _, is_abs = _parse_wq_numeric_value(vs)
+                    if nv is not None or is_abs:
+                        out.append({
+                            "item_name": sp["canonical"],
+                            "value_str": vs,
+                            "unit": _extract_unit_hint(vs) or sp["default_unit"],
+                            "limit_str": "",
+                            "plant": "",
+                        })
+            else:
+                _walk_json_for_wq_records(v, out, depth + 1)
+
+
+def _extract_wq_from_embedded_json(html_text: str) -> list[dict]:
+    """從 HTML <script> 標籤（__NEXT_DATA__、__NUXT__、application/json 或內嵌陣列）自動抽取水質報告。"""
+    records: list[dict] = []
+    # 1. <script id="__NEXT_DATA__"> 或 type="application/json"
+    for m in re.finditer(r"<script[^>]*>(.*?)</script>", html_text or "", flags=re.S | re.I):
+        body = (m.group(1) or "").strip()
+        if not body or len(body) < 10:
+            continue
+        if not any(kw in body.lower() for kw in ("ph", "turbid", "chlor", "渾濁", "濁度", "餘氯", "氯化物", "salin", "色度", "菌落", "大腸")):
+            continue
+        # 嘗試整段 JSON 解析
+        candidates = [body]
+        # 嘗試抓取賦值後的 JSON 物件/陣列
+        for m_assign in re.finditer(r"=\s*(\{.*\}|\[.*\])\s*;?", body, flags=re.S):
+            candidates.append(m_assign.group(1))
+        for cand in candidates:
+            if len(cand) > 2_000_000:
+                continue
+            try:
+                parsed = json.loads(cand)
+                _walk_json_for_wq_records(parsed, records)
+            except Exception:
+                continue
+    return _dedupe_wq_records(records)
+
+
+def _extract_wq_from_text_regex(plain_text: str) -> list[dict]:
+    """從網頁純文字自動比對「參數名稱 → 數值／未檢出」配對（排除標準說明句子避免誤抓限值）。"""
+    records: list[dict] = []
+    for line in (plain_text or "").splitlines():
+        ln = line.strip()
+        if len(ln) < 3 or len(ln) > 120:
+            continue
+        spec = _match_wq_param(ln)
+        if not spec:
+            continue
+        # 找到別名位置，只看它後面的文字
+        ln_low = ln.lower()
+        pos_end = -1
+        for al in sorted(spec["aliases"], key=len, reverse=True):
+            idx = ln_low.find(al.lower())
+            if idx >= 0:
+                pos_end = idx + len(al)
+                break
+        if pos_end < 0:
+            continue
+        tail = ln[pos_end:].strip(" :：|\t-")
+        if not tail:
+            continue
+        # 避免把「標準為 250 mg/L」「不得超過 1.0 NTU」當成實測值
+        if re.match(r"^(?:標準|标准|限值|上限|不得超過|不得超过|不高於|不高于|衛生標準|who|guideline)", tail, flags=re.I):
+            continue
+        if any(k in tail for k in ("未檢出", "未检出", "N.D.", "ABSENT")):
+            records.append({
+                "item_name": spec["canonical"],
+                "value_str": "未檢出",
+                "unit": spec["default_unit"],
+                "limit_str": "",
+                "plant": "",
+            })
+            continue
+        m_val = re.match(r"^([<>≤≥]?\s*\d+(?:\.\d+)?)\s*(mg/L|NTU|PSU|µS/cm|μS/cm|uS/cm|mS/cm|CFU/mL|MPN/100mL|‰|度|°C|℃)?", tail, flags=re.I)
+        if m_val:
+            num_txt = m_val.group(1).strip()
+            unit_txt = _extract_unit_hint(m_val.group(2) or "") or spec["default_unit"]
+            records.append({
+                "item_name": spec["canonical"],
+                "value_str": num_txt,
+                "unit": unit_txt,
+                "limit_str": "",
+                "plant": "",
+            })
+    return _dedupe_wq_records(records)
+
+
+def _discover_report_data_urls(html_text: str, base_url: str) -> dict:
+    """從 HTML 中探索同網域的 API/JSON、CSV、PDF 水質報告連結（嚴格限制同網域防 SSRF）。"""
+    base_host = urlparse(base_url).netloc.lower()
+    json_urls, csv_urls, pdf_urls = [], [], []
+    seen = set()
+
+    raw_refs = re.findall(r'(?:href|src|data-url|data-api)\s*=\s*["\']([^"\']+)["\']', html_text or "", flags=re.I)
+    raw_refs += re.findall(r'["\']((?:https?://[^"\'\s]+|/[a-zA-Z0-9_\-/\.]+)(?:water|quality|report|daily|api)[^"\'\s]*)["\']', html_text or "", flags=re.I)
+
+    for ref in raw_refs:
+        if ref.startswith(("javascript:", "mailto:", "tel:", "#")):
+            continue
+        full = urljoin(base_url, html.unescape(ref.strip()))
+        p = urlparse(full)
+        if p.scheme not in ("http", "https"):
+            continue
+        host = p.netloc.lower()
+        # 僅允許同網域或 macaowater.com 子網域
+        if host != base_host and not host.endswith(".macaowater.com"):
+            continue
+        path_low = p.path.lower()
+        if any(path_low.endswith(ext) for ext in (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2", ".ttf")):
+            continue
+        if full in seen:
+            continue
+        seen.add(full)
+        if path_low.endswith(".pdf"):
+            pdf_urls.append(full)
+        elif path_low.endswith(".csv"):
+            csv_urls.append(full)
+        elif path_low.endswith(".json") or "/api/" in path_low or "format=json" in p.query.lower():
+            json_urls.append(full)
+
+    return {"json_urls": json_urls[:4], "csv_urls": csv_urls[:2], "pdf_urls": pdf_urls[:2]}
+
+
+def _try_parse_pdf_bytes(raw_bytes: bytes) -> tuple[list[dict], str]:
+    """若本機環境已安裝 pypdf，嘗試直接解析官網 PDF 報告文字。"""
+    try:
+        import pypdf
+    except ImportError:
+        return [], ""
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+        pages_txt = "\n".join((p.extract_text() or "") for p in reader.pages[:4])
+        recs = _extract_wq_from_text_regex(pages_txt)
+        return recs, _extract_report_date(pages_txt)
+    except Exception:
+        return [], ""
+
+
+def _try_playwright_render(url: str, timeout_ms: int = 15000) -> tuple[str | None, str | None, str]:
+    """若官網採純前端 JS 渲染且本機已安裝 Playwright，自動以無頭瀏覽器載入完整 DOM。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None, None, "no_playwright"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+            page.wait_for_timeout(1200)
+            rendered_html = page.content()
+            rendered_text = page.inner_text("body")
+            browser.close()
+            return rendered_html, rendered_text, "ok"
+    except Exception as exc:
+        return None, None, f"{type(exc).__name__}"
+
+
+def _extract_salinity_range_strict(text: str) -> tuple[float, float, str] | None:
+    """
+    從公告純文字精準擷取「原水鹹度」範圍（避開網頁中「標準／限值 250 mg/L」等說明文字誤抓）。
+    回傳 (low, high, excerpt) 或 None。
+    """
+    patterns_range = [
+        r"(?:供澳)?原水鹹度(?:約|介乎|為)?\s*(\d+(?:\.\d+)?)\s*(?:[-–—至~]|到)\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L|毫克每升)",
+        r"鹹度(?:約|介乎|為)?\s*(\d+(?:\.\d+)?)\s*(?:[-–—至~]|到)\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)",
+    ]
+    for pat in patterns_range:
+        m = re.search(pat, text)
+        if m:
+            lo, hi = float(m.group(1)), float(m.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            if 0.0 <= hi <= 35000.0:
+                return lo, hi, m.group(0)
+
+    m_single = re.search(
+        r"(?:供澳)?原水鹹度(?:約|為)?\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L|毫克每升)",
+        text,
+    )
+    if m_single:
+        v = float(m_single.group(1))
+        if 0.0 <= v <= 35000.0:
+            return v, v, m_single.group(0)
+
+    for m_fb in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:[-–—至~]|到)\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text):
+        ctx = text[max(0, m_fb.start() - 20):m_fb.start()]
+        if any(bad in ctx for bad in ("標準", "限值", "閾值", "上限", "衛生", "WHO", "世衛")):
+            continue
+        if any(good in ctx for good in ("鹹度", "原水", "氯化物", "鹹潮")):
+            lo, hi = float(m_fb.group(1)), float(m_fb.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            if 0.0 <= hi <= 35000.0:
+                return lo, hi, m_fb.group(0)
+    return None
+
+
+def _http_get_safe(url: str, headers: dict, timeout_pair: tuple[int, int], verify_ssl: bool):
+    if not verify_ssl:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return requests.get(url, timeout=timeout_pair, headers=headers, verify=False)
+    return requests.get(url, timeout=timeout_pair, headers=headers, verify=True)
+
+
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_macao_raw_water_salinity(allow_ssl_fallback: bool = False) -> dict:
-    """抓取澳門海事及水務局原水鹹度公告，支援完整標頭、逾時重試與詳細錯誤診斷。"""
-    url = "https://www.marine.gov.mo/subpage.aspx?a_id=1706254888"
+def fetch_macao_raw_water_salinity(
+    allow_ssl_fallback: bool = False,
+    timeout_pair: tuple[int, int] = (10, 20),
+) -> dict:
+    """抓取澳門海事及水務局原水鹹度公告，支援完整標頭、嚴格句型比對與 SSL 備援選項。"""
+    url = MACAO_MARINE_URL
     ts_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     headers = {
         "User-Agent": (
@@ -886,43 +1806,30 @@ def fetch_macao_raw_water_salinity(allow_ssl_fallback: bool = False) -> dict:
                 verify_ssl = False
                 ssl_unverified_used = True
 
-            resp = requests.get(url, timeout=(10, 20), headers=headers, verify=verify_ssl)
+            resp = _http_get_safe(url, headers, timeout_pair, verify_ssl)
             resp.raise_for_status()
             resp.encoding = resp.apparent_encoding or "utf-8"
-            text = re.sub(r"<[^>]+>", " ", resp.text)
-            text = re.sub(r"\s+", " ", text)
-            m = re.search(r"原水鹹度為\s*(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*毫克/升", text)
-            if not m:
-                m = re.search(r"(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text)
-            if m:
-                low, high = float(m.group(1)), float(m.group(2))
-                if low > high:
-                    low, high = high, low
+            html_tables = extract_html_tables_to_dfs(resp.text)
+            plain_text = _html_to_plain_text(resp.text).replace("\n", " ")
+
+            matched = _extract_salinity_range_strict(plain_text)
+            if matched:
+                low, high, excerpt = matched
                 return {
                     "ok": True,
                     "low": low,
                     "high": high,
-                    "excerpt": m.group(0),
-                    "url": url,
-                    "fetched_at": ts_str,
-                    "ssl_unverified": ssl_unverified_used,
-                }
-            m_single = re.search(r"原水鹹度為\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text)
-            if m_single:
-                val = float(m_single.group(1))
-                return {
-                    "ok": True,
-                    "low": val,
-                    "high": val,
-                    "excerpt": m_single.group(0),
+                    "excerpt": excerpt,
+                    "tables": html_tables,
                     "url": url,
                     "fetched_at": ts_str,
                     "ssl_unverified": ssl_unverified_used,
                 }
             return {
                 "ok": False,
-                "error": f"已連線官網（HTTP {resp.status_code}），但頁面文字格式變更，請點擊官方連結核對。",
-                "detail": f"HTML 長度 {len(resp.text)} 字元，未比對到鹹度文字。",
+                "error": f"已連線官網（HTTP {resp.status_code}），但未比對到原水鹹度區間句型。",
+                "detail": f"HTML 長度 {len(resp.text)} 字元，擷取到 {len(html_tables)} 張表格。",
+                "tables": html_tables,
                 "url": url,
                 "fetched_at": ts_str,
             }
@@ -931,8 +1838,9 @@ def fetch_macao_raw_water_salinity(allow_ssl_fallback: bool = False) -> dict:
             if not allow_ssl_fallback or attempt == 1:
                 return {
                     "ok": False,
-                    "error": "暫無法連線澳門海事局官網（SSLError：憑證驗證失敗）。",
+                    "error": "目前網路環境憑證驗證失敗（SSLError），已改以備援表格呈現。",
                     "detail": str(exc)[:300],
+                    "tables": [],
                     "url": url,
                     "fetched_at": ts_str,
                 }
@@ -940,8 +1848,9 @@ def fetch_macao_raw_water_salinity(allow_ssl_fallback: bool = False) -> dict:
             status = exc.response.status_code if exc.response is not None else "未知"
             return {
                 "ok": False,
-                "error": f"官網回應錯誤（HTTP {status}），可能遭到防火牆或機器人防護攔截。",
+                "error": f"官網回應 HTTP {status}，已改以備援表格呈現。",
                 "detail": str(exc)[:300],
+                "tables": [],
                 "url": url,
                 "fetched_at": ts_str,
             }
@@ -950,11 +1859,396 @@ def fetch_macao_raw_water_salinity(allow_ssl_fallback: bool = False) -> dict:
             if attempt == 1:
                 return {
                     "ok": False,
-                    "error": f"暫無法連線澳門海事局官網（{type(exc).__name__}）。",
+                    "error": f"目前環境暫無法直連官網（{type(exc).__name__}），已改以備援表格呈現。",
                     "detail": str(exc)[:300],
+                    "tables": [],
                     "url": url,
                     "fetched_at": ts_str,
                 }
+
+    return {
+        "ok": False,
+        "error": "暫無法連線澳門海事局官網，已改以備援表格呈現。",
+        "detail": "",
+        "tables": [],
+        "url": url,
+        "fetched_at": ts_str,
+    }
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_macao_water_daily_report(
+    allow_ssl_fallback: bool = False,
+    timeout_pair: tuple[int, int] = (10, 20),
+) -> dict:
+    """
+    全自動多策略擷取澳門自來水「每日水質報告」：
+      1) HTML <table> 解析（含多水廠矩陣／橫置表）
+      2) <script> 內嵌 JSON 解析（Next.js / Nuxt / SPA 資料payload）
+      3) 同網域 API JSON / CSV / PDF 端點自動探索解析
+      4) 純文字參數鍵值正則萃取
+      5) 選配 Playwright 無頭瀏覽器渲染（僅在本機有安裝時自動啟用）
+    """
+    url = MACAO_WATER_REPORT_URL
+    ts_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-TW,zh;q=0.9,zh-HK;q=0.8,en;q=0.7",
+        "Connection": "close",
+    }
+
+    last_exc = None
+    verify_ssl = True
+    raw_html = ""
+    ssl_unverified_used = False
+
+    for attempt in range(2):
+        try:
+            if attempt == 1 and allow_ssl_fallback and isinstance(last_exc, requests.exceptions.SSLError):
+                verify_ssl = False
+                ssl_unverified_used = True
+            resp = _http_get_safe(url, headers, timeout_pair, verify_ssl)
+            resp.raise_for_status()
+            resp.encoding = resp.apparent_encoding or "utf-8"
+            raw_html = resp.text
+            break
+        except requests.exceptions.SSLError as exc:
+            last_exc = exc
+            if not allow_ssl_fallback or attempt == 1:
+                return {
+                    "ok": False,
+                    "records": [],
+                    "tables": [],
+                    "report_date": "",
+                    "pdf_url": "",
+                    "fetched_at": ts_str,
+                    "url": url,
+                    "method": "none",
+                    "note": "目前網路環境憑證驗證失敗（SSLError），已自動切換歷史存檔或離線參考表格。",
+                }
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 1:
+                return {
+                    "ok": False,
+                    "records": [],
+                    "tables": [],
+                    "report_date": "",
+                    "pdf_url": "",
+                    "fetched_at": ts_str,
+                    "url": url,
+                    "method": "none",
+                    "note": f"目前環境暫無法直連澳門自來水官網（{type(exc).__name__}），已自動切換歷史存檔或離線參考表格。",
+                }
+
+    plain_text = _html_to_plain_text(raw_html)
+    report_date = _extract_report_date(plain_text) or ts_str[:10]
+    discovered = _discover_report_data_urls(raw_html, url)
+    pdf_url = discovered["pdf_urls"][0] if discovered["pdf_urls"] else ""
+
+    # 策略 1：靜態 HTML <table>
+    dfs = extract_html_tables_to_dfs(raw_html)
+    if dfs:
+        dfs_sorted = sorted(dfs, key=_score_wq_table, reverse=True)
+        recs = []
+        for t_df in dfs_sorted:
+            if _score_wq_table(t_df) >= 10:
+                recs.extend(_normalize_table_to_wq_records(t_df))
+        recs = _dedupe_wq_records(recs)
+        if recs:
+            return {
+                "ok": True,
+                "records": recs,
+                "tables": dfs_sorted,
+                "report_date": report_date,
+                "pdf_url": pdf_url,
+                "fetched_at": ts_str,
+                "url": url,
+                "method": "html_table",
+                "note": f"已自動從官網 HTML 表格擷取 {len(recs)} 筆水質指標（原始表格 {len(dfs_sorted)} 張）。",
+                "ssl_unverified": ssl_unverified_used,
+            }
+
+    # 策略 2：內嵌 JSON
+    json_recs = _extract_wq_from_embedded_json(raw_html)
+    if len(json_recs) >= 2:
+        return {
+            "ok": True,
+            "records": json_recs,
+            "tables": dfs,
+            "report_date": report_date,
+            "pdf_url": pdf_url,
+            "fetched_at": ts_str,
+            "url": url,
+            "method": "embedded_json",
+            "note": f"已自動從官網內嵌結構化資料擷取 {len(json_recs)} 筆水質指標。",
+            "ssl_unverified": ssl_unverified_used,
+        }
+
+    # 策略 3：同網域探索 JSON API / CSV / PDF
+    probe_timeout = (min(5, timeout_pair[0]), min(8, timeout_pair[1]))
+    for api_url in discovered["json_urls"]:
+        try:
+            ar = _http_get_safe(api_url, {**headers, "Accept": "application/json,*/*"}, probe_timeout, verify_ssl)
+            if ar.status_code == 200 and len(ar.content) <= 3 * 1024 * 1024:
+                recs: list[dict] = []
+                _walk_json_for_wq_records(ar.json(), recs)
+                recs = _dedupe_wq_records(recs)
+                if len(recs) >= 2:
+                    return {
+                        "ok": True,
+                        "records": recs,
+                        "tables": dfs,
+                        "report_date": _extract_report_date(ar.text) or report_date,
+                        "pdf_url": pdf_url,
+                        "fetched_at": ts_str,
+                        "url": api_url,
+                        "method": "json_api",
+                        "note": f"已自動連線官網公開 API 擷取 {len(recs)} 筆水質指標。",
+                        "ssl_unverified": ssl_unverified_used,
+                    }
+        except Exception:
+            continue
+
+    for csv_url in discovered["csv_urls"]:
+        try:
+            cr = _http_get_safe(csv_url, headers, probe_timeout, verify_ssl)
+            if cr.status_code == 200 and len(cr.content) <= 3 * 1024 * 1024:
+                cr.encoding = cr.apparent_encoding or "utf-8"
+                c_df = pd.read_csv(io.StringIO(cr.text))
+                recs = _dedupe_wq_records(_normalize_table_to_wq_records(c_df))
+                if len(recs) >= 2:
+                    return {
+                        "ok": True,
+                        "records": recs,
+                        "tables": [c_df] + dfs,
+                        "report_date": _extract_report_date(cr.text) or report_date,
+                        "pdf_url": pdf_url,
+                        "fetched_at": ts_str,
+                        "url": csv_url,
+                        "method": "csv_link",
+                        "note": f"已自動讀取官網 CSV 報告共 {len(recs)} 筆水質指標。",
+                        "ssl_unverified": ssl_unverified_used,
+                    }
+        except Exception:
+            continue
+
+    for pu in discovered["pdf_urls"]:
+        try:
+            pr = _http_get_safe(pu, headers, probe_timeout, verify_ssl)
+            if pr.status_code == 200 and len(pr.content) <= 5 * 1024 * 1024:
+                p_recs, p_date = _try_parse_pdf_bytes(pr.content)
+                if len(p_recs) >= 2:
+                    return {
+                        "ok": True,
+                        "records": p_recs,
+                        "tables": dfs,
+                        "report_date": p_date or report_date,
+                        "pdf_url": pu,
+                        "fetched_at": ts_str,
+                        "url": pu,
+                        "method": "pdf_parse",
+                        "note": f"已自動解析官網 PDF 水質報告共 {len(p_recs)} 筆指標。",
+                        "ssl_unverified": ssl_unverified_used,
+                    }
+        except Exception:
+            continue
+
+    # 策略 4：純文字參數正則萃取
+    txt_recs = _extract_wq_from_text_regex(plain_text)
+    if len(txt_recs) >= 3:
+        return {
+            "ok": True,
+            "records": txt_recs,
+            "tables": dfs,
+            "report_date": report_date,
+            "pdf_url": pdf_url,
+            "fetched_at": ts_str,
+            "url": url,
+            "method": "text_regex",
+            "note": f"已自動從官網頁面文字擷取並結構化 {len(txt_recs)} 筆水質指標。",
+            "ssl_unverified": ssl_unverified_used,
+        }
+
+    # 策略 5：若頁面屬純前端 JS 渲染且本機已裝 Playwright，自動啟動無頭渲染再解析一次
+    pw_html, pw_text, pw_status = _try_playwright_render(url)
+    if pw_status == "ok" and pw_html:
+        pw_dfs = sorted(extract_html_tables_to_dfs(pw_html), key=_score_wq_table, reverse=True)
+        pw_recs: list[dict] = []
+        for t_df in pw_dfs:
+            if _score_wq_table(t_df) >= 10:
+                pw_recs.extend(_normalize_table_to_wq_records(t_df))
+        pw_recs = _dedupe_wq_records(pw_recs)
+        if not pw_recs:
+            pw_recs = _extract_wq_from_embedded_json(pw_html)
+        if not pw_recs and pw_text:
+            pw_recs = _extract_wq_from_text_regex(pw_text)
+        if pw_recs:
+            return {
+                "ok": True,
+                "records": pw_recs,
+                "tables": pw_dfs,
+                "report_date": _extract_report_date(pw_text or "") or report_date,
+                "pdf_url": pdf_url,
+                "fetched_at": ts_str,
+                "url": url,
+                "method": "playwright",
+                "note": f"已透過無頭瀏覽器渲染並自動擷取 {len(pw_recs)} 筆水質指標。",
+                "ssl_unverified": ssl_unverified_used,
+            }
+
+    extra_tip = (
+        "（本機尚未安裝 Playwright；若官網採動態渲染，可於終端執行 `pip install playwright && playwright install chromium` 啟用自動動態抓取。）"
+        if pw_status == "no_playwright"
+        else ""
+    )
+    return {
+        "ok": False,
+        "records": [],
+        "tables": dfs,
+        "report_date": report_date,
+        "pdf_url": pdf_url,
+        "fetched_at": ts_str,
+        "url": url,
+        "method": "fallback",
+        "note": f"官網採動態前端渲染或暫無可解析靜態欄位，已自動顯示歷史存檔或標準參考表格。{extra_tip}",
+    }
+
+
+def build_unified_water_report_table(
+    macao_res: dict | None,
+    hist_df: pd.DataFrame,
+    cl_threshold: float,
+    tide_phase: str = "平潮／未知",
+) -> tuple[pd.DataFrame, str, str]:
+    """
+    永遠產生結構完整、與 Tab 1 完全同標準的「供澳原水鹹度報告表格」。
+    優先序：1. 本次即時抓取 -> 2. 歷史已存檔公告 -> 3. 離線參考範例（誠實標註非即時）。
+    回傳：(report_df, mode_badge_text, mode_kind)
+    """
+    def _make_cl_row(label: str, cl_val: float, source_tag: str) -> dict:
+        conv = convert_any_input(cl_val, "mg/L (氯化物 Cl⁻)", 20.0)
+        d = classify_saltwater_intrusion(cl_val, cl_threshold, 0.0, tide_phase)
+        score_txt = f"{d['score']}/100" if d["score"] is not None else "待複核"
+        return {
+            "監測項目": label,
+            "公告／實測數值": f"{cl_val:.1f}",
+            "單位": "mg/L (Cl⁻)",
+            "等效鹽度 (PSU)": f"{conv['psu']:.3f}",
+            "EC25 (mS/cm)": f"{conv['ec25_ms_cm']:.3f}",
+            "參考限值／標準": f"≤ {cl_threshold:.0f} mg/L（注意線 {cl_threshold*0.6:.0f}）",
+            "風險等級（與 Tab 1 同公式）": f"{d['icon']} {d['short']}（{score_txt}）",
+            "資料狀態／來源": source_tag,
+        }
+
+    if isinstance(macao_res, dict) and macao_res.get("ok"):
+        lo, hi = float(macao_res["low"]), float(macao_res["high"])
+        mid = round(0.5 * (lo + hi), 1)
+        src = f"即時公告（{macao_res['fetched_at']}）"
+        rows = [
+            _make_cl_row("供澳原水鹹度｜當日低值", lo, src),
+            _make_cl_row("供澳原水鹹度｜中位代表值（統一基準）", mid, src),
+            _make_cl_row("供澳原水鹹度｜當日高值（保守口徑）", hi, src),
+        ]
+        badge = f"🟢 即時官方公告表格：{macao_res['excerpt']}（擷取時間：{macao_res['fetched_at']}）"
+        return pd.DataFrame(rows, columns=REPORT_COLUMNS), badge, "live"
+
+    if isinstance(hist_df, pd.DataFrame) and not hist_df.empty:
+        last = hist_df.iloc[-1]
+        lo, hi, mid = float(last["low_mg_l"]), float(last["high_mg_l"]), float(last["mid_mg_l"])
+        src = f"歷史存檔（{last['fetched_at']}）"
+        rows = [
+            _make_cl_row("供澳原水鹹度｜最近低值", lo, src),
+            _make_cl_row("供澳原水鹹度｜中位代表值（統一基準）", mid, src),
+            _make_cl_row("供澳原水鹹度｜最近高值（保守口徑）", hi, src),
+        ]
+        badge = f"顯示最近一次成功擷取之原水報告表格（擷取時間：{last['fetched_at']}）"
+        return pd.DataFrame(rows, columns=REPORT_COLUMNS), badge, "history"
+
+    src_demo = "離線參考範例（非即時官網數據）"
+    rows = [
+        _make_cl_row("供澳原水鹹度｜離線低值參考", 80.0, src_demo),
+        _make_cl_row("供澳原水鹹度｜離線中位代表值", 145.0, src_demo),
+        _make_cl_row("供澳原水鹹度｜離線高值參考", 210.0, src_demo),
+    ]
+    badge = "📋 已顯示標準原水報告表格（離線參考範例 80 / 145 / 210 mg/L，非即時官網數據；連線後按「更新全部官方報告」即可自動覆蓋）"
+    return pd.DataFrame(rows, columns=REPORT_COLUMNS), badge, "offline"
+
+
+def build_unified_daily_wq_table(
+    mw_res: dict | None,
+    wq_hist_df: pd.DataFrame,
+    cl_threshold: float,
+    tide_phase: str = "平潮／未知",
+) -> tuple[pd.DataFrame, str, str, dict | None]:
+    """
+    永遠產生與「供澳原水鹹度報告表格」完全同格式（REPORT_COLUMNS）的「澳門自來水每日水質報告表格」。
+    優先序：1. 本次自動即時抓取 -> 2. 本機歷史存檔 CSV -> 3. 標準離線參考範例（誠實標註非即時）。
+    回傳：(wq_df, badge_text, kind, cl_candidate)
+    """
+    def _records_to_df(records: list[dict], source_tag: str, is_demo: bool) -> tuple[pd.DataFrame, dict | None]:
+        rows = []
+        cl_cand = None
+        for r in records:
+            base_name = str(r.get("item_name", "")).strip()
+            plant = str(r.get("plant", "")).strip()
+            disp_name = f"{base_name}｜{plant}" if plant else base_name
+            val_str = str(r.get("value_str", "")).strip()
+            unit_str = str(r.get("unit", "")).strip()
+            limit_str = str(r.get("limit_str", "")).strip()
+            ev = _evaluate_wq_row(
+                item_name=base_name,
+                val_str=val_str,
+                unit_str=unit_str,
+                limit_str=limit_str,
+                cl_threshold=cl_threshold,
+                tide_phase=tide_phase,
+                is_demo=is_demo,
+            )
+            if ev["cl_mg_l"] is not None and cl_cand is None:
+                cl_cand = {"cl_mg_l": ev["cl_mg_l"], "label": disp_name}
+            rows.append({
+                "監測項目": disp_name,
+                "公告／實測數值": val_str,
+                "單位": unit_str or "—",
+                "等效鹽度 (PSU)": ev["psu_str"],
+                "EC25 (mS/cm)": ev["ec25_str"],
+                "參考限值／標準": ev["limit_display"],
+                "風險等級（與 Tab 1 同公式）": ev["status_str"],
+                "資料狀態／來源": source_tag,
+            })
+        return pd.DataFrame(rows, columns=REPORT_COLUMNS), cl_cand
+
+    # 1) 本次自動即時抓取成功
+    if isinstance(mw_res, dict) and mw_res.get("ok") and mw_res.get("records"):
+        r_date = mw_res.get("report_date") or mw_res.get("fetched_at", "")
+        src = f"即時報告（{r_date}）"
+        df_out, cl_cand = _records_to_df(mw_res["records"], src, is_demo=False)
+        badge = f"🟢 即時每日水質報告表格：{mw_res.get('note', '')}（報告日期：{r_date}）"
+        return df_out, badge, "live", cl_cand
+
+    # 2) 本機／session 歷史存檔
+    if isinstance(wq_hist_df, pd.DataFrame) and not wq_hist_df.empty:
+        latest_date = str(wq_hist_df["report_date"].iloc[-1])
+        latest_rows = wq_hist_df[wq_hist_df["report_date"].astype(str) == latest_date]
+        fetched_at = str(latest_rows["fetched_at"].iloc[-1])
+        recs = latest_rows.to_dict(orient="records")
+        src = f"歷史存檔（{latest_date}）"
+        df_out, cl_cand = _records_to_df(recs, src, is_demo=False)
+        badge = f"顯示最近一次自動存檔之每日水質報告表格（報告日期：{latest_date}｜擷取時間：{fetched_at}）"
+        return df_out, badge, "history", cl_cand
+
+    # 3) 標準離線參考範例（非即時官網數據，與原水報告表格完全一致）
+    demo_recs = make_offline_wq_demo_records(cl_threshold=cl_threshold)
+    src_demo = "離線參考範例（非即時官網數據）"
+    df_out, cl_cand = _records_to_df(demo_recs, src_demo, is_demo=True)
+    badge = "📋 已顯示標準每日水質報告表格（目前採離線參考範例，非即時官網數據；連線官網後自動覆蓋更新）"
+    return df_out, badge, "offline", cl_cand
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -964,7 +2258,7 @@ def fetch_cloud_csv(url: str) -> dict:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return {"ok": False, "error": "請輸入有效的 http:// 或 https:// 公開 CSV 網址。"}
     try:
-        resp = requests.get(clean_url, timeout=8, headers={"User-Agent": "BoZhiFu-WebApp/3.0"})
+        resp = requests.get(clean_url, timeout=8, headers={"User-Agent": "BoZhiFu-WebApp/3.1"})
         resp.raise_for_status()
         if len(resp.content) > 5 * 1024 * 1024:
             return {"ok": False, "error": "回應檔案超過 5 MB 上限，請縮小查詢筆數（如 results=144）。"}
@@ -978,7 +2272,7 @@ def fetch_cloud_csv(url: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 雙能源動態功耗計算與 30 天混合天氣模擬（保留原版）
+# 雙能源動態功耗計算與 30 天混合天氣模擬
 # ---------------------------------------------------------------------------
 RADIO_PROFILES = {
     "BLE 低功耗藍牙 (近岸 / 泳池)": {"tx_ma": 22.0, "tx_s": 0.25, "idle_note": "極低功耗，適合近岸中繼或泳池"},
@@ -1087,7 +2381,7 @@ def render_kpi(col, label: str, value: str, sub: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# Session State 初始化與按鈕回呼（避免 widget 狀態衝突）
+# Session State 初始化與按鈕回呼
 # ---------------------------------------------------------------------------
 def _init_state() -> None:
     defaults = {
@@ -1096,12 +2390,14 @@ def _init_state() -> None:
         "active_tide_phase": "平潮／未知",
         "editor_version": 0,
         "table_source_label": "內建預設時序範例（可直接修改）",
-        "table_focus_mode": "最新一筆（表格最後一列）",
+        "table_focus_mode": FOCUS_OPTIONS[0],
         "range_snapshot_sig": None,
         "cloud_wl_map": None,
         "horizon_h": 3,
         "fallback_interval_min": 15,
         "enable_spike_guard": True,
+        "allow_ssl_fallback": False,
+        "auto_official_init_done": False,
         "import_banner": None,
         "import_banner_kind": "info",
     }
@@ -1135,10 +2431,32 @@ def _set_table_state(
         st.session_state["import_banner_kind"] = kind
 
 
+def _run_official_refresh(target: str = "all", timeout_pair: tuple[int, int] = (10, 20), clear_cache: bool = True) -> None:
+    allow_ssl = bool(st.session_state.get("allow_ssl_fallback", False))
+    if target in ("all", "raw"):
+        if clear_cache:
+            fetch_macao_raw_water_salinity.clear()
+        m_res = fetch_macao_raw_water_salinity(allow_ssl_fallback=allow_ssl, timeout_pair=timeout_pair)
+        st.session_state["tab2_macao_result"] = m_res
+        if m_res.get("ok"):
+            _record_official_snapshot(m_res["low"], m_res["high"], m_res["fetched_at"], m_res["excerpt"])
+    if target in ("all", "wq"):
+        if clear_cache:
+            fetch_macao_water_daily_report.clear()
+        mw_res = fetch_macao_water_daily_report(allow_ssl_fallback=allow_ssl, timeout_pair=timeout_pair)
+        st.session_state["tab2_mw_result"] = mw_res
+        if mw_res.get("ok") and mw_res.get("records"):
+            _record_wq_snapshot(mw_res["records"], mw_res.get("report_date", ""), mw_res["fetched_at"], mw_res.get("method", ""))
+
+
 def _cb_load_official_data(force_refresh: bool = True) -> None:
     if force_refresh:
         fetch_macao_raw_water_salinity.clear()
-    macao = fetch_macao_raw_water_salinity()
+    macao = fetch_macao_raw_water_salinity(
+        allow_ssl_fallback=bool(st.session_state.get("allow_ssl_fallback", False)),
+        timeout_pair=(10, 20),
+    )
+    st.session_state["tab2_macao_result"] = macao
     if macao["ok"]:
         low, high = float(macao["low"]), float(macao["high"])
         _record_official_snapshot(low, high, macao["fetched_at"], macao["excerpt"])
@@ -1155,7 +2473,10 @@ def _cb_load_official_data(force_refresh: bool = True) -> None:
             pd.DataFrame(rows, columns=TABLE_COLUMNS),
             f"澳門海事局即時公告：{macao['excerpt']}",
             is_range_snapshot=is_range,
-            banner=f"已即時抓取澳門海事及水務局原水鹹度公告：{macao['excerpt']}（已填入表格）。",
+            banner=(
+                f"已即時抓取澳門海事及水務局原水鹹度公告：{macao['excerpt']}（已填入表格）。"
+                "系統已採統一基準：同時標示低值、中位代表值與當日高值風險，與自訂數據共用同一套門檻尺規。"
+            ),
             kind="success",
         )
     else:
@@ -1200,11 +2521,24 @@ def _cb_apply_macao_from_tab2(macao: dict) -> None:
     )
 
 
+def _cb_apply_wq_cl_from_tab2(cl_val: float, label: str, source_tag: str) -> None:
+    rows = [
+        {"時間／測點": f"每日水質報告・{label}", "實測數值": float(cl_val), "水溫 (°C)": 20.0, "距河口距離 (km, 選填)": np.nan}
+    ]
+    _set_table_state(
+        pd.DataFrame(rows, columns=TABLE_COLUMNS),
+        f"澳門自來水每日水質報告：{source_tag}",
+        unit="mg/L (氯化物 Cl⁻)",
+        is_range_snapshot=False,
+        banner=f"已由 Tab 2 帶入水質報告「{label}」({float(cl_val):.1f} mg/L) 至 Tab 1 表格。",
+        kind="success",
+    )
+
+
 def _cb_apply_cloud_to_tab1() -> None:
     parsed = st.session_state.get("cloud_parsed_df")
     if parsed is None or parsed.empty:
         return
-    # 若存在同分鐘多筆紀錄則保留秒數
     has_dup_min = parsed["timestamp"].dt.strftime("%Y-%m-%d %H:%M").duplicated().any()
     ts_fmt = "%Y-%m-%d %H:%M:%S" if has_dup_min else "%Y-%m-%d %H:%M"
 
@@ -1249,12 +2583,17 @@ def _cb_reset_threshold() -> None:
 
 _init_state()
 
+# 首次啟動自動嘗試擷取官方原水與每日水質報告（短逾時，避免離線環境卡頓）
+if not st.session_state.get("auto_official_init_done", False):
+    _run_official_refresh(target="all", timeout_pair=(4, 6), clear_cache=False)
+    st.session_state["auto_official_init_done"] = True
+
 # ---------------------------------------------------------------------------
 # 側邊欄（精簡＋白話說明「鹹潮警戒標準設定」）
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### ⚙️ 鹹潮警戒標準設定")
-    st.caption("決定氯化物高到多少就亮黃／橙／紅燈的統一標準線；調整後全站 3 個分頁同步重算。")
+    st.caption("全站 3 個分頁統一套用同一組門檻與分級公式；調整後即時同步重算。")
     cl_threshold = st.number_input(
         "飲用水原水氯化物限值 (mg/L)",
         min_value=20.0,
@@ -1276,7 +2615,8 @@ with st.sidebar:
           🟢 <b>正常（安全）</b>：&lt; {cl_threshold*0.6:.0f} mg/L（風險 0–39）<br>
           🟡 <b>注意（逼近）</b>：{cl_threshold*0.6:.0f}–{cl_threshold-0.1:.1f} mg/L（風險 40–64）<br>
           🟠 <b>警戒（超標）</b>：{cl_threshold:.0f}–{cl_threshold*2-0.1:.1f} mg/L（風險 65–84）<br>
-          🔴 <b>危險（嚴重）</b>：≥ {cl_threshold*2:.0f} mg/L（風險 85–100）
+          🔴 <b>危險（嚴重）</b>：≥ {cl_threshold*2:.0f} mg/L（風險 85–100）<br>
+          🟣 <b>待複核（突變）</b>：單步劇烈跳變暫緩評分
         </div>
         """,
         unsafe_allow_html=True,
@@ -1286,10 +2626,10 @@ with st.sidebar:
     st.divider()
     with st.expander("🔗 官方公開數據來源（參考連結）", expanded=False):
         st.markdown(
-            """
-- [澳門海事局｜供澳原水鹹度](https://www.marine.gov.mo/subpage.aspx?a_id=1706254888)
+            f"""
+- [澳門海事局｜供澳原水鹹度]({MACAO_MARINE_URL})
 - [澳門海事局｜實況潮汐圖](https://m.marine.gov.mo/seawayScheduled/Tide/PredictedActual.aspx)
-- [澳門自來水｜每日水質報告](https://www.macaowater.com/about-macao-water/daily-water-quality-report)
+- [澳門自來水｜每日水質報告]({MACAO_WATER_REPORT_URL})
             """
         )
     st.info("📌 **系統責任邊界**：本平台僅供水質監測與提醒人員複核，不自動執行停水、閘門或消毒控制。")
@@ -1301,9 +2641,9 @@ with st.sidebar:
 st.markdown(
     """
     <div class="hero-banner">
-      <h2 style="margin:0;color:#0F172A;">🌊 波智浮｜澳門河口鹹潮診斷與雙能源平台</h2>
+      <h2 style="margin:0;color:#0F172A;">🌊 波智浮｜澳門水質監測與鹹潮預測平台</h2>
       <div style="color:#475569;font-size:0.90rem;margin-top:3px;">
-        全站統一門檻與評分公式（健康指數 = 100 − 風險指數），以表格輸入整合即時診斷、未來 1–6 小時趨勢預測與 LoRaWAN 雲端串接
+        全站統一門檻與評分公式（健康指數 = 100 − 風險指數），以表格輸入整合即時診斷、未來 1–6 小時趨勢預測、自動官方原水與水質報告表格及 LoRaWAN 雲端串接
       </div>
     </div>
     """,
@@ -1312,7 +2652,7 @@ st.markdown(
 
 tab1, tab2, tab3 = st.tabs([
     "🎯 1. 鹹潮即時診斷與未來預測（核心）",
-    "📡 2. 官方數據與硬體雲端串接",
+    "📡 2. 官方水質報告與硬體雲端串接",
     "⚡ 3. 波智浮雙能源與省電評估",
 ])
 
@@ -1383,12 +2723,11 @@ with tab1:
         st.divider()
         horizon_h = st.slider("未來預測時長 (小時)", min_value=1, max_value=6, value=3, key="horizon_h")
         focus_mode = st.radio(
-            "頂部指數顯示對象",
-            ["最新一筆（表格最後一列）", "全表最高風險那一筆"],
+            "頂部指數評分口徑（自訂與官方統一）",
+            FOCUS_OPTIONS,
             key="table_focus_mode",
         )
 
-    # 讀取與換算表格每一列（同時記錄含標籤但數值缺漏的列，供品質提醒）
     evaluated_rows = []
     series_rows = []
     explicit_na_cnt = 0
@@ -1402,13 +2741,11 @@ with tab1:
         label = raw_lbl if has_raw_lbl else f"樣本 {idx + 1}"
 
         if not _is_valid_num(raw_val):
-            # 只有當該列確實有填寫時間／測點標籤時才視為缺漏讀數（避免按「＋」尚未打字就誤報）
             if has_raw_lbl:
                 explicit_na_cnt += 1
                 series_rows.append({"raw_label": raw_lbl, "label": label, "cl_mg_l": np.nan})
             continue
 
-        # ===== [補完區塊：依第 1–1200 行既有函式與狀態介面補寫，銜接原檔第 1200 行之後] =====
         conv = convert_any_input(float(raw_val), unit, temp_c)
         series_rows.append({"raw_label": raw_lbl, "label": label, "cl_mg_l": conv["cl_mg_l"]})
         evaluated_rows.append({
@@ -1437,7 +2774,7 @@ with tab1:
             )
         with adv_c2:
             enable_spike_guard = st.checkbox(
-                "啟用單步異常跳變保護（待複核防誤判）",
+                "啟用單步異常跳變保護（紫燈待複核防誤判）",
                 key="enable_spike_guard",
             )
 
@@ -1446,7 +2783,7 @@ with tab1:
             st.info("目前表格尚無有效數值，請於表格至少填入 1 筆實測讀數，或點擊右側「用官方資料測試」。")
     else:
         range_sig = st.session_state.get("range_snapshot_sig")
-        is_range_snapshot = bool(range_sig) and (_df_signature(edited_df) == range_sig)
+        is_range_snapshot = bool(range_sig) and (_df_signature(edited_df) == range_sig) and len(evaluated_rows) >= 2
         if range_sig and not is_range_snapshot:
             st.session_state["range_snapshot_sig"] = None
 
@@ -1456,7 +2793,6 @@ with tab1:
             cloud_wl_map=st.session_state.get("cloud_wl_map"),
         )
 
-        # 單步劇烈跳變檢查（排除範圍快照）
         is_last_spike = False
         if enable_spike_guard and (not is_range_snapshot) and len(evaluated_rows) >= 2:
             prev_cl = float(evaluated_rows[-2]["實測氯化物 Cl⁻ (mg/L)"])
@@ -1465,17 +2801,15 @@ with tab1:
             if jump >= max(cl_threshold * 1.5, 300.0) and (jump / max(prev_cl, 20.0)) >= 3.0:
                 is_last_spike = True
 
-        # 預測計算（僅在非範圍快照且未觸發突變保護時執行外推）
         fc = None
         trend_for_last = 0.0
         if (not is_range_snapshot) and (not is_last_spike):
             fc = forecast_salinity_series(df_ts, horizon_hours=horizon_h)
             trend_for_last = float(fc["trend_per_h"])
 
-        # 逐列評分
         scored_rows = []
         for i, er in enumerate(evaluated_rows):
-            is_latest = (i == len(evaluated_rows) - 1)
+            is_latest = (i == len(evaluated_rows) - 1) and (not is_range_snapshot)
             diag_i = classify_saltwater_intrusion(
                 cl_mg_l=er["實測氯化物 Cl⁻ (mg/L)"],
                 cl_limit=cl_threshold,
@@ -1485,22 +2819,77 @@ with tab1:
             )
             scored_rows.append({**er, "diag": diag_i})
 
-        if focus_mode == "全表最高風險那一筆":
-            focus_item = max(
-                scored_rows,
-                key=lambda x: (
-                    x["diag"]["score"] if x["diag"]["score"] is not None else -1,
-                    x["實測氯化物 Cl⁻ (mg/L)"],
-                ),
+        range_breakdown_html = ""
+        basis_note = ""
+
+        if is_range_snapshot:
+            cl_vals_all = [float(r["實測氯化物 Cl⁻ (mg/L)"]) for r in evaluated_rows]
+            lo_cl, hi_cl = min(cl_vals_all), max(cl_vals_all)
+            mid_cl = round(0.5 * (lo_cl + hi_cl), 1)
+            mid_conv = convert_any_input(mid_cl, "mg/L (氯化物 Cl⁻)", 20.0)
+            lo_diag = classify_saltwater_intrusion(lo_cl, cl_threshold, 0.0, tide_in)
+            mid_diag = classify_saltwater_intrusion(mid_cl, cl_threshold, 0.0, tide_in)
+            hi_diag = classify_saltwater_intrusion(hi_cl, cl_threshold, 0.0, tide_in)
+
+            mid_item = {
+                "時間／測點": "官方當日區間・中位代表值",
+                "raw_label": "mid",
+                "輸入數值": mid_cl,
+                "水溫 (°C)": 20.0,
+                "距河口距離 (km)": None,
+                "實測氯化物 Cl⁻ (mg/L)": mid_cl,
+                "實用鹽度 (PSU)": mid_conv["psu"],
+                "EC25 (mS/cm)": mid_conv["ec25_ms_cm"],
+                "below_pss78_limit": mid_conv["below_pss78_limit"],
+                "diag": mid_diag,
+            }
+            range_breakdown_html = (
+                f"<strong>官方當日區間全貌：</strong>"
+                f"低值 {lo_cl:.1f} mg/L（{lo_diag['icon']} {lo_diag['short']}）｜ "
+                f"中位 {mid_cl:.1f} mg/L（{mid_diag['icon']} {mid_diag['short']}）｜ "
+                f"高值 {hi_cl:.1f} mg/L（{hi_diag['icon']} {hi_diag['short']}）"
             )
+            if hi_diag["level_code"] > mid_diag["level_code"] and focus_mode.startswith("統一基準"):
+                range_breakdown_html += f"　·　<em>提醒：當日峰值達 {hi_cl:.1f} mg/L（{hi_diag['icon']} {hi_diag['short']}），高潮時段請留意</em>"
+
+            if focus_mode.startswith("統一基準"):
+                focus_item = mid_item
+                basis_note = "統一基準（官方「低值–高值」區間取中位代表值評分，避免誤把全日峰值當成當下即時值）"
+            elif focus_mode.startswith("保守口徑"):
+                focus_item = max(
+                    scored_rows,
+                    key=lambda x: (
+                        x["diag"]["score"] if x["diag"]["score"] is not None else -1,
+                        x["實測氯化物 Cl⁻ (mg/L)"],
+                    ),
+                )
+                basis_note = "保守口徑（自訂與官方資料一律取最高風險／當日高值評分）"
+            else:
+                focus_item = scored_rows[-1]
+                basis_note = "表格最後一列（目前最後一列為官方當日高值）"
         else:
-            focus_item = scored_rows[-1]
+            mid_item = None
+            if focus_mode.startswith("保守口徑"):
+                focus_item = max(
+                    scored_rows,
+                    key=lambda x: (
+                        x["diag"]["score"] if x["diag"]["score"] is not None else -1,
+                        x["實測氯化物 Cl⁻ (mg/L)"],
+                    ),
+                )
+                basis_note = "保守口徑（自訂與官方資料一律取最高風險那一筆評分）"
+            elif focus_mode.startswith("統一基準"):
+                focus_item = scored_rows[-1]
+                basis_note = "統一基準（連續時序取最新一筆實測值評分，與官方中位代表值共用同一套門檻尺規）"
+            else:
+                focus_item = scored_rows[-1]
+                basis_note = "表格最後一列"
 
         extra_warn = None
         if explicit_na_cnt > 0:
             extra_warn = f"表格中有 {explicit_na_cnt} 列含標籤但缺漏數值，已於評分時略過。"
         elif is_range_snapshot:
-            extra_warn = "目前為官方當日低值–高值區間快照，下方已啟用「官方區間情境推估」；累積多筆不同日期公告或帶入連續 CSV 後可自動切換為實測趨勢預測。"
+            extra_warn = "目前為官方當日低值–高值區間快照：已採統一基準並同步列出低／中／高值狀態，下方亦已啟用「官方區間情境推估」。"
 
         temp_note = "微鹹水區平滑估算" if focus_item["below_pss78_limit"] else "PSS-78"
         render_top_status_block(
@@ -1513,13 +2902,18 @@ with tab1:
             source_label=st.session_state.get("table_source_label", "手動輸入"),
             cl_threshold=cl_threshold,
             temp_note=temp_note,
+            basis_note=basis_note,
+            range_breakdown_html=range_breakdown_html,
             extra_warning=extra_warn,
         )
 
-        # 換算與分級結果表
         st.markdown("#### 📋 換算與風險分級明細")
+        disp_source = scored_rows
+        if is_range_snapshot and mid_item is not None:
+            disp_source = sorted(scored_rows + [mid_item], key=lambda x: x["實測氯化物 Cl⁻ (mg/L)"])
+
         disp_records = []
-        for item in scored_rows:
+        for item in disp_source:
             d = item["diag"]
             disp_records.append({
                 "時間／測點": item["時間／測點"],
@@ -1535,7 +2929,6 @@ with tab1:
             })
         st.dataframe(pd.DataFrame(disp_records), hide_index=True, **_stretch_kwargs(st.dataframe))
 
-        # 未來 1–6 小時預測區
         st.divider()
         st.markdown(f"#### 🔮 未來 1–{horizon_h} 小時鹹潮趨勢預測")
         if is_range_snapshot:
@@ -1607,7 +3000,6 @@ with tab1:
             )
             st.plotly_chart(fig_rg, **_stretch_kwargs(st.plotly_chart))
 
-            # 輸出未來 +1 ~ +horizon_h 小時明細
             r_disp = rdf[rdf["horizon_h"] >= 1].copy()
             r_disp["預測步長"] = r_disp["horizon_h"].apply(lambda h: f"+{h} 小時")
             r_disp["推估時間"] = r_disp["timestamp"].dt.strftime("%Y-%m-%d %H:%M")
@@ -1629,7 +3021,6 @@ with tab1:
                 key="dl_official_range_fc",
             )
 
-            # 累積多筆不同日期／數值的官方公告後，提供一鍵載入做真實趨勢預測
             off_hist = _load_official_history()
             if len(off_hist) >= 2:
                 st.caption(f"📚 已自動累積 **{len(off_hist)} 筆**官方歷史公告，可一鍵載入進行跨日真實趨勢預測：")
@@ -1653,7 +3044,7 @@ with tab1:
             else:
                 st.caption("💡 小提示：切換表格上方「目前潮汐階段」為漲潮／高潮／退潮，圖表會立即切換為對應的半日潮波動推估；持續在不同日期抓取官方公告滿 2 筆後，這裡也會出現一鍵載入歷史趨勢的按鈕。")
         elif is_last_spike:
-            st.warning("最新一筆觸發單步跳變保護（待複核），已暫停預測。若確認數值真實，可於上方「進階時序與突變檢查設定」關閉保護。")
+            st.warning("最新一筆觸發單步跳變保護（紫燈待複核），已暫停預測。若確認數值真實，可於上方「進階時序與突變檢查設定」關閉保護。")
         elif fc is None or fc["future_df"].empty:
             st.info("表格至少需要 2 筆有效讀數才可建立趨勢預測。請按表格下方「＋」新增讀數，或至 Tab 2 帶入雲端／CSV 序列。")
         else:
@@ -1722,7 +3113,6 @@ with tab1:
                 mime="text/csv",
             )
 
-        # 上中下游鹹界空間剖析（填 ≥2 筆距河口距離即自動顯示）
         df_eval_spatial = pd.DataFrame(evaluated_rows)
         if df_eval_spatial["距河口距離 (km)"].notna().sum() >= 2:
             st.divider()
@@ -1755,38 +3145,207 @@ with tab1:
             st.plotly_chart(fig_sp, **_stretch_kwargs(st.plotly_chart))
 
 # ===========================================================================
-# TAB 2: 官方數據與硬體雲端串接
+# TAB 2: 官方原水報告表格 ＋ 每日水質報告表格（全自動、免手動輸入）＋ 硬體雲端串接
 # ===========================================================================
 with tab2:
-    st.markdown("### 📡 官方公開數據與 LoRaWAN 雲端／本地 CSV 串接")
-    st.caption("成功讀取後可一鍵寫入 Tab 1 表格；若有效時序達 60 筆以上，Tab 1 將自動啟用 Random Forest 機器學習預測。")
+    st.markdown("### 📡 澳門官方水質報告表格與硬體雲端串接")
+    st.caption(
+        "「供澳原水鹹度」與「澳門自來水每日水質報告」均採全自動抓取、同格式統一表格呈現（與 Tab 1 共用相同門檻與燈號公式），無須手動整理；"
+        "匯入連續硬體 CSV 達 60 筆以上時，Tab 1 會自動升級為 Random Forest 預測。"
+    )
 
-    st.markdown("#### 1. 澳門海事局｜供澳原水鹹度公告")
-    if st.button("🔄 立即抓取澳門海事局最新鹹度", key="btn_fetch_macao_tab2", **_stretch_kwargs(st.button)):
-        fetch_macao_raw_water_salinity.clear()
-        m_res = fetch_macao_raw_water_salinity()
-        st.session_state["tab2_macao_result"] = m_res
-        if m_res["ok"]:
-            _record_official_snapshot(m_res["low"], m_res["high"], m_res["fetched_at"], m_res["excerpt"])
+    st.markdown("#### 1. 供澳原水與自來水水質報告（全自動網頁表格檢視）")
+
+    btn_c1, btn_c2, btn_c3 = st.columns([1.35, 1.3, 1.35])
+    with btn_c1:
+        if st.button("🔄 更新全部官方報告表格", key="btn_fetch_all_tab2", type="primary", **_stretch_kwargs(st.button)):
+            with st.spinner("正在自動擷取澳門海事局與澳門自來水報告⋯"):
+                _run_official_refresh(target="all", timeout_pair=(10, 20), clear_cache=True)
+    with btn_c2:
+        if st.button("🔄 更新原水鹹度表", key="btn_fetch_macao_tab2", **_stretch_kwargs(st.button)):
+            with st.spinner("正在更新供澳原水鹹度公告⋯"):
+                _run_official_refresh(target="raw", timeout_pair=(10, 20), clear_cache=True)
+    with btn_c3:
+        if st.button("🔄 更新每日水質報告表", key="btn_fetch_mw_tab2", **_stretch_kwargs(st.button)):
+            with st.spinner("正在自動解析澳門自來水每日水質報告⋯"):
+                _run_official_refresh(target="wq", timeout_pair=(10, 20), clear_cache=True)
+
+    st.checkbox("連線憑證異常時嘗試略過 SSL 驗證（學校／內網環境備援）", key="allow_ssl_fallback")
+
     macao_res = st.session_state.get("tab2_macao_result")
-    if macao_res:
-        if macao_res["ok"]:
-            st.success(f"已取得：{macao_res['excerpt']}（抓取時間：{macao_res['fetched_at']}）")
+    mw_res = st.session_state.get("tab2_mw_result")
+    hist_df_now = _load_official_history()
+    wq_hist_df_now = _load_wq_history()
+    active_tide = st.session_state.get("active_tide_phase", "平潮／未知")
+
+    # ---- 1A. 供澳原水鹹度報告表格 ----
+    st.markdown("##### 🌊 供澳原水鹹度報告表格（澳門海事及水務局）")
+    report_df, report_badge, report_kind = build_unified_water_report_table(
+        macao_res=macao_res,
+        hist_df=hist_df_now,
+        cl_threshold=cl_threshold,
+        tide_phase=active_tide,
+    )
+    if report_kind == "live":
+        st.success(report_badge)
+    else:
+        st.info(report_badge)
+
+    if isinstance(macao_res, dict) and not macao_res.get("ok"):
+        st.caption(f"原水連線備註：{macao_res.get('error', '')}（表格已自動顯示可用存檔或離線參考範例）")
+
+    st.dataframe(report_df, hide_index=True, **_stretch_kwargs(st.dataframe))
+
+    act_c1, act_c2 = st.columns([1.4, 1.4])
+    with act_c1:
+        if isinstance(macao_res, dict) and macao_res.get("ok"):
             st.button(
-                "➡️ 帶入此公告至 Tab 1 表格",
+                "➡️ 帶入此原水公告至 Tab 1 診斷與預測",
                 type="primary",
                 on_click=_cb_apply_macao_from_tab2,
                 args=(macao_res,),
                 key="btn_apply_macao_tab2",
                 **_stretch_kwargs(st.button),
             )
-        else:
-            st.warning(macao_res["error"])
+        elif not hist_df_now.empty:
+            last_h = hist_df_now.iloc[-1]
+            hist_pack = {
+                "ok": True,
+                "low": float(last_h["low_mg_l"]),
+                "high": float(last_h["high_mg_l"]),
+                "excerpt": str(last_h["excerpt"]),
+                "fetched_at": str(last_h["fetched_at"]),
+            }
+            st.button(
+                "➡️ 帶入最近歷史原水公告至 Tab 1 診斷",
+                on_click=_cb_apply_macao_from_tab2,
+                args=(hist_pack,),
+                key="btn_apply_hist_latest_tab2",
+                **_stretch_kwargs(st.button),
+            )
+    with act_c2:
+        st.download_button(
+            "⬇️ 下載原水報告表格 CSV",
+            data=report_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="bozhifu_raw_water_report.csv",
+            mime="text/csv",
+            key="dl_tab2_report_csv",
+            **_stretch_kwargs(st.download_button),
+        )
+
+    if isinstance(macao_res, dict) and macao_res.get("tables"):
+        with st.expander(f"🗂️ 檢視海事局網頁擷取之原始表格（共 {len(macao_res['tables'])} 張）", expanded=False):
+            for t_idx, t_df in enumerate(macao_res["tables"], start=1):
+                st.caption(f"海事局原始表格 {t_idx}")
+                st.dataframe(t_df, hide_index=True, **_stretch_kwargs(st.dataframe))
+
+    st.divider()
+
+    # ---- 1B. 澳門自來水｜每日水質報告表格（與原水完全同格式、全自動呈現） ----
+    st.markdown("##### 💧 澳門自來水｜每日水質報告表格（與原水同格式自動顯示）")
+    wq_df, wq_badge, wq_kind, wq_cl_cand = build_unified_daily_wq_table(
+        mw_res=mw_res,
+        wq_hist_df=wq_hist_df_now,
+        cl_threshold=cl_threshold,
+        tide_phase=active_tide,
+    )
+    if wq_kind == "live":
+        st.success(wq_badge)
+    else:
+        st.info(wq_badge)
+
+    if isinstance(mw_res, dict) and not mw_res.get("ok"):
+        st.caption(f"水質報告連線備註：{mw_res.get('note', '')}")
+    if isinstance(mw_res, dict) and mw_res.get("pdf_url"):
+        st.caption(f"官方偵測到報告 PDF 連結：[{mw_res['pdf_url']}]({mw_res['pdf_url']})")
+
+    st.dataframe(wq_df, hide_index=True, **_stretch_kwargs(st.dataframe))
+
+    wact_c1, wact_c2 = st.columns([1.4, 1.4])
+    with wact_c1:
+        if wq_cl_cand is not None:
+            src_tag = (
+                "即時每日報告"
+                if wq_kind == "live"
+                else ("歷史存檔報告" if wq_kind == "history" else "離線參考範例")
+            )
+            st.button(
+                f"➡️ 帶入報告「{wq_cl_cand['label']}」({wq_cl_cand['cl_mg_l']:.1f} mg/L) 至 Tab 1 診斷",
+                on_click=_cb_apply_wq_cl_from_tab2,
+                args=(wq_cl_cand["cl_mg_l"], wq_cl_cand["label"], src_tag),
+                key="btn_apply_wq_cl_tab2",
+                **_stretch_kwargs(st.button),
+            )
+    with wact_c2:
+        st.download_button(
+            "⬇️ 下載每日水質報告表格 CSV",
+            data=wq_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="bozhifu_daily_water_quality_report.csv",
+            mime="text/csv",
+            key="dl_tab2_wq_report_csv",
+            **_stretch_kwargs(st.download_button),
+        )
+
+    if isinstance(mw_res, dict) and mw_res.get("tables"):
+        with st.expander(f"🗂️ 檢視澳門自來水官網原始各水廠明細表（共 {len(mw_res['tables'])} 張）", expanded=False):
+            for t_idx, t_df in enumerate(mw_res["tables"], start=1):
+                st.caption(f"自來水原始明細表 {t_idx}（擷取時間：{mw_res['fetched_at']}）")
+                st.dataframe(t_df, hide_index=True, **_stretch_kwargs(st.dataframe))
+
+    # ---- 1C. 歷史自動存檔紀錄表 ----
+    if (not hist_df_now.empty) or (not wq_hist_df_now.empty):
+        st.markdown("##### 📚 歷史自動存檔紀錄表")
+        htab_names = []
+        if not hist_df_now.empty:
+            htab_names.append("🌊 原水鹹度歷史")
+        if not wq_hist_df_now.empty:
+            htab_names.append("💧 每日水質報告歷史")
+        htabs = st.tabs(htab_names)
+        t_pos = 0
+        if not hist_df_now.empty:
+            with htabs[t_pos]:
+                h_disp = hist_df_now.copy()
+                h_disp["中位風險（統一基準）"] = [
+                    f"{classify_saltwater_intrusion(float(v), cl_threshold, 0.0, '平潮／未知')['icon']} "
+                    f"{classify_saltwater_intrusion(float(v), cl_threshold, 0.0, '平潮／未知')['short']}"
+                    for v in h_disp["mid_mg_l"]
+                ]
+                h_disp["高值風險（保守口徑）"] = [
+                    f"{classify_saltwater_intrusion(float(v), cl_threshold, 0.0, '平潮／未知')['icon']} "
+                    f"{classify_saltwater_intrusion(float(v), cl_threshold, 0.0, '平潮／未知')['short']}"
+                    for v in h_disp["high_mg_l"]
+                ]
+                h_disp = h_disp.rename(
+                    columns={
+                        "fetched_at": "擷取時間",
+                        "low_mg_l": "低值 (mg/L)",
+                        "high_mg_l": "高值 (mg/L)",
+                        "mid_mg_l": "中位 (mg/L)",
+                        "excerpt": "公告原文摘要",
+                    }
+                )
+                st.dataframe(h_disp, hide_index=True, **_stretch_kwargs(st.dataframe))
+            t_pos += 1
+        if not wq_hist_df_now.empty:
+            with htabs[t_pos]:
+                wh_disp = wq_hist_df_now.rename(
+                    columns={
+                        "fetched_at": "擷取時間",
+                        "report_date": "報告日期",
+                        "item_name": "監測項目",
+                        "value_str": "數值",
+                        "unit": "單位",
+                        "limit_str": "參考限值／標準",
+                        "plant": "水廠",
+                        "method_note": "擷取來源",
+                    }
+                )
+                st.dataframe(wh_disp, hide_index=True, **_stretch_kwargs(st.dataframe))
 
     st.divider()
     st.markdown("#### 2. 雲端硬體 CSV URL（ThingSpeak / LoRaWAN / 公開連結）或本地檔案上傳")
     src_mode = st.radio(
-        "選擇匯入方式",
+        "選擇硬體時序匯入方式",
         ["公開 CSV URL（Cloud / ThingSpeak）", "上傳本地 CSV 檔案"],
         horizontal=True,
         key="tab2_csv_mode",
@@ -1796,7 +3355,7 @@ with tab2:
     if src_mode.startswith("公開"):
         cloud_url = st.text_input(
             "公開 CSV 網址（http:// 或 https://，檔案上限 5 MB）",
-            placeholder="[https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144](https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144)",
+            placeholder="https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144",
             key="tab2_cloud_url",
         )
         if st.button("📥 連線讀取雲端 CSV", key="btn_fetch_cloud_csv"):
