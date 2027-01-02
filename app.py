@@ -862,39 +862,99 @@ def _cb_load_official_history_to_table(metric_col: str = "high_mg_l") -> None:
 # 官方公開數據與硬體雲端 CSV 安全抓取
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_macao_raw_water_salinity() -> dict:
-    """抓取澳門海事及水務局原水鹹度公告，支援跨行正則解析。"""
+def fetch_macao_raw_water_salinity(allow_ssl_fallback: bool = False) -> dict:
+    """抓取澳門海事及水務局原水鹹度公告，支援完整標頭、逾時重試與詳細錯誤診斷。"""
     url = "https://www.marine.gov.mo/subpage.aspx?a_id=1706254888"
     ts_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    try:
-        resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-        resp.raise_for_status()
-        resp.encoding = resp.apparent_encoding or "utf-8"
-        text = re.sub(r"<[^>]+>", " ", resp.text)
-        text = re.sub(r"\s+", " ", text)
-        m = re.search(r"原水鹹度為\s*(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*毫克/升", text)
-        if not m:
-            m = re.search(r"(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text)
-        if m:
-            low, high = float(m.group(1)), float(m.group(2))
-            if low > high:
-                low, high = high, low
-            return {"ok": True, "low": low, "high": high, "excerpt": m.group(0), "url": url, "fetched_at": ts_str}
-        return {"ok": False, "error": "已連線官網，但頁面文字格式變更，請點擊官方連結核對。", "url": url, "fetched_at": ts_str}
-    except Exception as exc:
-        return {"ok": False, "error": f"暫無法連線澳門海事局官網（{type(exc).__name__}）。", "url": url, "fetched_at": ts_str}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-TW,zh;q=0.9,zh-HK;q=0.8,en;q=0.7",
+        "Connection": "close",
+    }
+    ssl_unverified_used = False
+    last_exc = None
 
+    for attempt in range(2):
+        try:
+            verify_ssl = True
+            if attempt == 1 and allow_ssl_fallback and isinstance(last_exc, requests.exceptions.SSLError):
+                verify_ssl = False
+                ssl_unverified_used = True
 
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_hko_tide() -> pd.DataFrame:
-    url = "https://data.weather.gov.hk/weatherAPI/hko_data/tide/ALL_tc.csv"
-    try:
-        resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-        resp.raise_for_status()
-        resp.encoding = resp.apparent_encoding or "utf-8"
-        return pd.read_csv(io.StringIO(resp.text))
-    except Exception:
-        return pd.DataFrame()
+            resp = requests.get(url, timeout=(10, 20), headers=headers, verify=verify_ssl)
+            resp.raise_for_status()
+            resp.encoding = resp.apparent_encoding or "utf-8"
+            text = re.sub(r"<[^>]+>", " ", resp.text)
+            text = re.sub(r"\s+", " ", text)
+            m = re.search(r"原水鹹度為\s*(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*毫克/升", text)
+            if not m:
+                m = re.search(r"(\d+(?:\.\d+)?)\s*[-–至~]\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text)
+            if m:
+                low, high = float(m.group(1)), float(m.group(2))
+                if low > high:
+                    low, high = high, low
+                return {
+                    "ok": True,
+                    "low": low,
+                    "high": high,
+                    "excerpt": m.group(0),
+                    "url": url,
+                    "fetched_at": ts_str,
+                    "ssl_unverified": ssl_unverified_used,
+                }
+            m_single = re.search(r"原水鹹度為\s*(\d+(?:\.\d+)?)\s*(?:毫克/升|mg/L)", text)
+            if m_single:
+                val = float(m_single.group(1))
+                return {
+                    "ok": True,
+                    "low": val,
+                    "high": val,
+                    "excerpt": m_single.group(0),
+                    "url": url,
+                    "fetched_at": ts_str,
+                    "ssl_unverified": ssl_unverified_used,
+                }
+            return {
+                "ok": False,
+                "error": f"已連線官網（HTTP {resp.status_code}），但頁面文字格式變更，請點擊官方連結核對。",
+                "detail": f"HTML 長度 {len(resp.text)} 字元，未比對到鹹度文字。",
+                "url": url,
+                "fetched_at": ts_str,
+            }
+        except requests.exceptions.SSLError as exc:
+            last_exc = exc
+            if not allow_ssl_fallback or attempt == 1:
+                return {
+                    "ok": False,
+                    "error": "暫無法連線澳門海事局官網（SSLError：憑證驗證失敗）。",
+                    "detail": str(exc)[:300],
+                    "url": url,
+                    "fetched_at": ts_str,
+                }
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else "未知"
+            return {
+                "ok": False,
+                "error": f"官網回應錯誤（HTTP {status}），可能遭到防火牆或機器人防護攔截。",
+                "detail": str(exc)[:300],
+                "url": url,
+                "fetched_at": ts_str,
+            }
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 1:
+                return {
+                    "ok": False,
+                    "error": f"暫無法連線澳門海事局官網（{type(exc).__name__}）。",
+                    "detail": str(exc)[:300],
+                    "url": url,
+                    "fetched_at": ts_str,
+                }
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -1230,8 +1290,6 @@ with st.sidebar:
 - [澳門海事局｜供澳原水鹹度](https://www.marine.gov.mo/subpage.aspx?a_id=1706254888)
 - [澳門海事局｜實況潮汐圖](https://m.marine.gov.mo/seawayScheduled/Tide/PredictedActual.aspx)
 - [澳門自來水｜每日水質報告](https://www.macaowater.com/about-macao-water/daily-water-quality-report)
-- [香港天文台｜實時潮汐 CSV](https://data.weather.gov.hk/weatherAPI/hko_data/tide/ALL_tc.csv)
-- [香港環保署｜歷史水質開放數據](https://data.gov.hk/tc-data/dataset/hk-epd-waterteam-marine-water-quality-historical-data-tc)
             """
         )
     st.info("📌 **系統責任邊界**：本平台僅供水質監測與提醒人員複核，不自動執行停水、閘門或消毒控制。")
@@ -1703,44 +1761,30 @@ with tab2:
     st.markdown("### 📡 官方公開數據與 LoRaWAN 雲端／本地 CSV 串接")
     st.caption("成功讀取後可一鍵寫入 Tab 1 表格；若有效時序達 60 筆以上，Tab 1 將自動啟用 Random Forest 機器學習預測。")
 
-    c_off1, c_off2 = st.columns(2, gap="medium")
-    with c_off1:
-        st.markdown("#### 1. 澳門海事局｜供澳原水鹹度公告")
-        if st.button("🔄 立即抓取澳門海事局最新鹹度", key="btn_fetch_macao_tab2", **_stretch_kwargs(st.button)):
-            fetch_macao_raw_water_salinity.clear()
-            m_res = fetch_macao_raw_water_salinity()
-            st.session_state["tab2_macao_result"] = m_res
-            if m_res["ok"]:
-                _record_official_snapshot(m_res["low"], m_res["high"], m_res["fetched_at"], m_res["excerpt"])
-        macao_res = st.session_state.get("tab2_macao_result")
-        if macao_res:
-            if macao_res["ok"]:
-                st.success(f"已取得：{macao_res['excerpt']}（抓取時間：{macao_res['fetched_at']}）")
-                st.button(
-                    "➡️ 帶入此公告至 Tab 1 表格",
-                    type="primary",
-                    on_click=_cb_apply_macao_from_tab2,
-                    args=(macao_res,),
-                    key="btn_apply_macao_tab2",
-                    **_stretch_kwargs(st.button),
-                )
-            else:
-                st.warning(macao_res["error"])
-
-    with c_off2:
-        st.markdown("#### 2. 香港天文台｜實時潮汐 CSV")
-        if st.button("🔄 讀取香港天文台潮汐 CSV", key="btn_fetch_hko_tab2", **_stretch_kwargs(st.button)):
-            with st.spinner("連線香港天文台..."):
-                st.session_state["tab2_hko_df"] = fetch_hko_tide()
-        hko_df = st.session_state.get("tab2_hko_df")
-        if isinstance(hko_df, pd.DataFrame) and not hko_df.empty:
-            st.success(f"已讀取 {len(hko_df)} 筆潮汐資料。")
-            st.dataframe(hko_df.head(10), hide_index=True, **_stretch_kwargs(st.dataframe))
-        elif isinstance(hko_df, pd.DataFrame):
-            st.info("尚未連線或目前無法取得香港天文台 CSV。")
+    st.markdown("#### 1. 澳門海事局｜供澳原水鹹度公告")
+    if st.button("🔄 立即抓取澳門海事局最新鹹度", key="btn_fetch_macao_tab2", **_stretch_kwargs(st.button)):
+        fetch_macao_raw_water_salinity.clear()
+        m_res = fetch_macao_raw_water_salinity()
+        st.session_state["tab2_macao_result"] = m_res
+        if m_res["ok"]:
+            _record_official_snapshot(m_res["low"], m_res["high"], m_res["fetched_at"], m_res["excerpt"])
+    macao_res = st.session_state.get("tab2_macao_result")
+    if macao_res:
+        if macao_res["ok"]:
+            st.success(f"已取得：{macao_res['excerpt']}（抓取時間：{macao_res['fetched_at']}）")
+            st.button(
+                "➡️ 帶入此公告至 Tab 1 表格",
+                type="primary",
+                on_click=_cb_apply_macao_from_tab2,
+                args=(macao_res,),
+                key="btn_apply_macao_tab2",
+                **_stretch_kwargs(st.button),
+            )
+        else:
+            st.warning(macao_res["error"])
 
     st.divider()
-    st.markdown("#### 3. 雲端硬體 CSV URL（ThingSpeak / LoRaWAN / 公開連結）或本地檔案上傳")
+    st.markdown("#### 2. 雲端硬體 CSV URL（ThingSpeak / LoRaWAN / 公開連結）或本地檔案上傳")
     src_mode = st.radio(
         "選擇匯入方式",
         ["公開 CSV URL（Cloud / ThingSpeak）", "上傳本地 CSV 檔案"],
@@ -1752,7 +1796,7 @@ with tab2:
     if src_mode.startswith("公開"):
         cloud_url = st.text_input(
             "公開 CSV 網址（http:// 或 https://，檔案上限 5 MB）",
-            placeholder="https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144",
+            placeholder="[https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144](https://api.thingspeak.com/channels/XXXX/feeds.csv?results=144)",
             key="tab2_cloud_url",
         )
         if st.button("📥 連線讀取雲端 CSV", key="btn_fetch_cloud_csv"):
